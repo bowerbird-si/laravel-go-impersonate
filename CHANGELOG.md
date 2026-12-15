@@ -6,6 +6,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
 ### Fixed
 
 - Wrap `laravelimpersonate.New[User]()` and other inline code identifiers in `docs/home.toml` in backticks so Markdown renderers do not parse `[User]()` as an empty link (#8).
