@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bowerbird-si/laravel-go-impersonate"
 	"github.com/bowerbird-si/laravel-go-impersonate/impersonatetest"
@@ -716,6 +717,9 @@ func TestSecurityGateRegressionsCore(t *testing.T) {
 		if err := mgr.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
 			t.Fatalf("Leave err = %v, want ErrCorruptState", err)
 		}
+		if !mgr.IsQuarantined() {
+			t.Fatal("failed logout cleanup must set explicit _impersonate_quarantined marker")
+		}
 		if !mgr.HasAnyImpersonationState() {
 			t.Fatal("failed logout cleanup must retain quarantine markers so protection stays active")
 		}
@@ -820,4 +824,237 @@ func TestSecurityGateRegressionsCore(t *testing.T) {
 			t.Fatalf("nil guard err = %v, want ErrMissingUserProvider", err)
 		}
 	})
+
+	t.Run("deleted or provider-failing actor cannot fall back to guard snapshot", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, sess, _, _, _ := newTestFixture()
+		webGuard.Login(admin)
+		webGuard.RemoveUser(admin.ID) // Actor deleted from provider while still logged in.
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), sess, reg)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, admin, member, "web"); !errors.Is(err, impersonate.ErrUnauthenticated) {
+			t.Fatalf("deleted actor err = %v, want ErrUnauthenticated", err)
+		}
+		if mgr.IsImpersonating() {
+			t.Fatal("deleted actor must not enter impersonation")
+		}
+
+		// Provider returning an error must fail Take instead of falling back.
+		errGuard := &failingLookupGuard{Guard: impersonatetest.NewGuard("web", admin, member), findErr: errors.New("db offline")}
+		errGuard.Login(admin)
+		mgrErr, err := impersonate.NewManager(impersonate.DefaultConfig(), impersonatetest.NewSession(), mapGuardRegistry{"web": errGuard})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgrErr.Take(ctx, admin, member, "web"); err == nil || !strings.Contains(err.Error(), "db offline") {
+			t.Fatalf("provider error on actor lookup = %v, want db offline", err)
+		}
+	})
+
+	t.Run("failed cross-guard Take rollback quarantines when target logout fails", func(t *testing.T) {
+		ctx, admin, _, _, _, webGuard, _, _, _, sess, _, _, _ := newTestFixture()
+		targetOnAdmin := &impersonatetest.User{ID: "admin-target@example.test", PasswordHash: "hash-t", AllowTarget: true}
+		adminGuard := impersonatetest.NewGuard("admin", targetOnAdmin)
+		webGuard.Login(admin)
+		adminGuard.LogoutErr = errors.New("target logout failed")
+		failStore := &failingCreateGrantStore{MemoryGrantStore: impersonate.NewMemoryGrantStore(), createErr: errors.New("grant db down")}
+		reg := impersonatetest.NewGuardRegistry(webGuard, adminGuard)
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), sess, reg, impersonate.WithGrantStore(failStore))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		err = mgr.Take(ctx, admin, targetOnAdmin, "admin")
+		if err == nil || !strings.Contains(err.Error(), "grant db down") {
+			t.Fatalf("Take err = %v, want grant db down", err)
+		}
+		if !mgr.IsQuarantined() || !mgr.HasAnyImpersonationState() {
+			t.Fatal("failed target logout during grant-creation rollback must retain quarantine")
+		}
+
+		// Also cover QuietLogin mutating state before returning an error while QuietLogout fails.
+		sess2 := impersonatetest.NewSession()
+		w2 := impersonatetest.NewGuard("web", admin)
+		w2.Login(admin)
+		dirtyTarget := &dirtyLoginGuard{Guard: impersonatetest.NewGuard("admin", targetOnAdmin), loginErr: errors.New("partial login")}
+		dirtyTarget.LogoutErr = errors.New("cannot undo dirty login")
+		mgr2, err := impersonate.NewManager(impersonate.DefaultConfig(), sess2, mapGuardRegistry{"web": w2, "admin": dirtyTarget})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		err = mgr2.Take(ctx, admin, targetOnAdmin, "admin")
+		if err == nil || !strings.Contains(err.Error(), "partial login") {
+			t.Fatalf("Take err = %v, want partial login", err)
+		}
+		if !mgr2.IsQuarantined() || !mgr2.HasAnyImpersonationState() {
+			t.Fatal("incomplete QuietLogin rollback must retain quarantine")
+		}
+	})
+
+	t.Run("bounded MemoryGrantStore expires claims and grants and revokes sessions", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		store := impersonate.NewMemoryGrantStore(
+			impersonate.WithClock(func() time.Time { return now }),
+			impersonate.WithGrantTTL(10*time.Minute),
+			impersonate.WithClaimTTL(10*time.Minute),
+			impersonate.WithMaxEntries(2),
+		)
+		ctx := context.Background()
+		if ok, err := store.ClaimSourceSession(ctx, ""); ok || !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("empty source claim = (%v, %v), want (false, ErrCorruptState)", ok, err)
+		}
+		for _, id := range []string{"s1", "s2", "s3"} {
+			ok, err := store.ClaimSourceSession(ctx, id)
+			if !ok || err != nil {
+				t.Fatalf("ClaimSourceSession(%s) = (%v, %v)", id, ok, err)
+			}
+		}
+		if _, claims, _ := store.Stats(); claims > 2 {
+			t.Fatalf("claims exceeded MaxEntries=2: got %d", claims)
+		}
+		if err := store.Create(ctx, impersonate.Grant{Token: "t1", SessionID: "post-1"}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := store.RevokeSession(ctx, "post-1"); err != nil {
+			t.Fatalf("RevokeSession: %v", err)
+		}
+		if _, ok, err := store.Consume(ctx, "t1"); ok || err != nil {
+			t.Fatalf("revoked grant must not consume: ok=%v err=%v", ok, err)
+		}
+		now = now.Add(11 * time.Minute)
+		if g, c, r := store.Stats(); g != 0 || c != 0 || r != 0 {
+			t.Fatalf("expected all expired entries pruned, got grants=%d claims=%d revoked=%d", g, c, r)
+		}
+	})
+
+	t.Run("empty session ID fails closed when GrantStore or session binding is expected", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, _, _, _, _ := newTestFixture()
+		webGuard.Login(admin)
+		noIDSession := &idlessSession{Session: impersonatetest.NewSession()}
+		store := impersonate.NewMemoryGrantStore()
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), noIDSession, reg, impersonate.WithGrantStore(store))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, admin, member, "web"); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("Take without session ID + GrantStore err = %v, want ErrCorruptState", err)
+		}
+
+		// Session with stored _impersonate_session_id but empty current ID must fail closed on Leave.
+		sess := impersonatetest.NewSession()
+		mgr2, err := impersonate.NewManager(impersonate.DefaultConfig(), sess, reg)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr2.Take(ctx, admin, member, "web"); err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		sess.SessionID = ""
+		if err := mgr2.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("Leave with empty current session ID err = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("RequireSealedRememberCookies fails closed without sealer and Config isolates slices and guard hash keys", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, sess, jar, _, _ := newTestFixture()
+		jar.Incoming["remember_web"] = "secret-remember"
+		webGuard.Login(admin)
+
+		cfg := impersonate.DefaultConfig()
+		cfg.RequireSealedRememberCookies = true
+		cfg.AdditionalRememberPrefixes = []string{"custom_rem"}
+		mgr, err := impersonate.NewManager(cfg, sess, reg, impersonate.WithCookieJar(jar))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, admin, member, "web"); !errors.Is(err, impersonate.ErrRememberSealRequired) {
+			t.Fatalf("missing sealer err = %v, want ErrRememberSealRequired", err)
+		}
+
+		// Config() must return a cloned slice.
+		c1 := mgr.Config()
+		c1.AdditionalRememberPrefixes[0] = "mutated"
+		if mgr.Config().AdditionalRememberPrefixes[0] != "custom_rem" {
+			t.Fatal("Manager.Config() returned shared AdditionalRememberPrefixes slice")
+		}
+
+		// password_hash_ is reserved even when PasswordHashPrefix is customized.
+		badCfg := impersonate.DefaultConfig()
+		badCfg.PasswordHashPrefix = "custom_ph_"
+		badCfg.SessionKey = "password_hash_web"
+		if err := badCfg.Validate(); !errors.Is(err, impersonate.ErrInvalidConfig) {
+			t.Fatalf("expected password_hash_ reserved regardless of custom prefix, got %v", err)
+		}
+
+		// ValidateForGuards catches collision with custom guard's derived password-hash key.
+		badGuardCfg := impersonate.DefaultConfig()
+		badGuardCfg.PasswordHashPrefix = "ph_"
+		badGuardCfg.SessionKey = "ph_admin"
+		if err := badGuardCfg.ValidateForGuards("web", "admin"); !errors.Is(err, impersonate.ErrInvalidConfig) {
+			t.Fatalf("expected per-guard password_hash key collision rejected, got %v", err)
+		}
+
+		// Cross-type CanBeImpersonated allows equal ID on distinct model type.
+		otherType := distinctModelUser{id: admin.ID}
+		if !mgr.CanBeImpersonated(ctx, otherType, "web") {
+			t.Fatal("expected distinct model type with same ID to be impersonatable when policy allows")
+		}
+	})
 }
+
+type mapGuardRegistry map[string]impersonate.Guard
+
+func (r mapGuardRegistry) Guard(name string) (impersonate.Guard, error) {
+	g, ok := r[name]
+	if !ok {
+		return nil, &impersonate.GuardError{Kind: impersonate.ErrMissingUserProvider, Guard: name}
+	}
+	return g, nil
+}
+
+func (r mapGuardRegistry) GuardNames() []string {
+	names := make([]string, 0, len(r))
+	for k := range r {
+		names = append(names, k)
+	}
+	return names
+}
+
+type failingLookupGuard struct {
+	*impersonatetest.Guard
+	findErr error
+}
+
+func (g *failingLookupGuard) FindUserByID(_ context.Context, _ string) (impersonate.User, error) {
+	return nil, g.findErr
+}
+
+type failingCreateGrantStore struct {
+	*impersonate.MemoryGrantStore
+	createErr error
+}
+
+func (s *failingCreateGrantStore) Create(_ context.Context, _ impersonate.Grant) error {
+	return s.createErr
+}
+
+type dirtyLoginGuard struct {
+	*impersonatetest.Guard
+	loginErr error
+}
+
+func (g *dirtyLoginGuard) QuietLogin(ctx context.Context, user impersonate.User) error {
+	_ = g.Guard.QuietLogin(ctx, user)
+	return g.loginErr
+}
+
+type idlessSession struct {
+	*impersonatetest.Session
+}
+
+func (idlessSession) ID() string { return "" }
+
+type distinctModelUser struct{ id string }
+
+func (u distinctModelUser) AuthIdentifier() string  { return u.id }
+func (u distinctModelUser) CanBeImpersonated() bool { return true }

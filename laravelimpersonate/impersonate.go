@@ -10,7 +10,6 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
-	"go.laravel.com/crypt"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
@@ -77,6 +76,7 @@ func (p *Package[U]) Register(app *laravel.Registrar) error {
 	}
 
 	coreCfg := cfg.ToCoreConfig()
+	locks := newSessionLockPool()
 	svc := &Service[U]{
 		config:     cfg,
 		coreConfig: coreCfg,
@@ -85,16 +85,20 @@ func (p *Package[U]) Register(app *laravel.Registrar) error {
 	state := &State{
 		coreConfig: coreCfg,
 		grants:     grants,
+		locks:      locks,
 	}
 
 	app.Services(svc)
 	app.Services(state)
 
 	// Attach global Cache-Control: no-store enforcement for impersonation routes
-	// (covering router-level 405/404 responses) and per-request cookie sync +
-	// context bridge to the web stack.
+	// (covering router-level 405/404 responses), per-session-cookie serialization
+	// before StartSession so concurrent Logout/Login and Leave requests cannot
+	// interleave on stale session snapshots, and per-request cookie sync +
+	// session-revocation tracking on the web stack.
 	app.Middleware(func(m *laravel.Middleware) {
 		m.Global.Append(noStoreImpersonateMiddleware{})
+		m.Web.Prepend(sessionLockMiddleware{locks: locks})
 		m.Web.Append(cookieSyncMiddleware{})
 	})
 
@@ -178,9 +182,9 @@ func (s *Service[U]) Config() Config[U] {
 	return s.config.clone()
 }
 
-// CoreConfig returns a copy of the validated core configuration.
+// CoreConfig returns an isolated copy of the validated core configuration.
 func (s *Service[U]) CoreConfig() impersonate.Config {
-	return s.coreConfig
+	return s.coreConfig.Clone()
 }
 
 // State holds non-generic impersonation configuration so middleware and session
@@ -188,11 +192,12 @@ func (s *Service[U]) CoreConfig() impersonate.Config {
 type State struct {
 	coreConfig impersonate.Config
 	grants     impersonate.GrantStore
+	locks      *sessionLockPool
 }
 
-// CoreConfig returns a copy of the core configuration.
+// CoreConfig returns an isolated copy of the core configuration.
 func (s *State) CoreConfig() impersonate.Config {
-	return s.coreConfig
+	return s.coreConfig.Clone()
 }
 
 // From resolves the application's [*Service] for user type U from ctx.
@@ -226,14 +231,12 @@ func managerWithRegistry[U auth.Authenticatable](r *web.Request) (*impersonate.M
 	opts := []impersonate.Option{
 		impersonate.WithPolicy(svc.config.Policy),
 		impersonate.WithCookieJar(&laravelCookieJar{req: r, state: rs}),
+		impersonate.WithCookieSealer(newLaravelCookieSealer(r)),
 		impersonate.WithGrantStore(svc.grants),
 		impersonate.WithEventDispatcher(laravelEventDispatcher{req: r}),
 	}
-	if encrypter, err := crypt.From(r); err == nil && encrypter != nil {
-		opts = append(opts, impersonate.WithCookieSealer(laravelCookieSealer{encrypter: encrypter}))
-	}
 
-	mgr, err := impersonate.NewManager(svc.coreConfig, sess, guards, opts...)
+	mgr, err := impersonate.NewManager(svc.coreConfig.Clone(), sess, guards, opts...)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -143,16 +143,17 @@ func (c Config[U]) ToCoreConfig() impersonate.Config {
 		extraRemember = []string{impersonate.DefaultRememberPrefix}
 	}
 	return impersonate.Config{
-		SessionKey:                 c.SessionKey,
-		SessionGuard:               c.SessionGuard,
-		SessionGuardUsing:          c.SessionGuardUsing,
-		DefaultImpersonatorGuard:   c.DefaultImpersonatorGuard,
-		TakeRedirectTo:             c.TakeRedirectTo,
-		LeaveRedirectTo:            c.LeaveRedirectTo,
-		RememberPrefix:             c.RememberPrefix,
-		AdditionalRememberPrefixes: extraRemember,
-		AllowPasswordlessActors:    c.AllowPasswordlessActors,
-		PasswordHashPrefix:         impersonate.DefaultPasswordHashSessionPrefix,
+		SessionKey:                   c.SessionKey,
+		SessionGuard:                 c.SessionGuard,
+		SessionGuardUsing:            c.SessionGuardUsing,
+		DefaultImpersonatorGuard:     c.DefaultImpersonatorGuard,
+		TakeRedirectTo:               c.TakeRedirectTo,
+		LeaveRedirectTo:              c.LeaveRedirectTo,
+		RememberPrefix:               c.RememberPrefix,
+		AdditionalRememberPrefixes:   extraRemember,
+		AllowPasswordlessActors:      c.AllowPasswordlessActors,
+		RequireSealedRememberCookies: true,
+		PasswordHashPrefix:           impersonate.DefaultPasswordHashSessionPrefix,
 		PasswordHashKeyFunc: func(guard string) string {
 			if guard == impersonate.DefaultImpersonatorGuard {
 				return ""
@@ -164,10 +165,8 @@ func (c Config[U]) ToCoreConfig() impersonate.Config {
 
 // Validate checks that cfg and all registered custom guard factories are valid.
 func (c Config[U]) Validate() error {
-	if err := c.ToCoreConfig().Validate(); err != nil {
-		return err
-	}
 	seen := map[string]bool{impersonate.DefaultImpersonatorGuard: true}
+	allGuards := []string{c.DefaultImpersonatorGuard}
 	for _, g := range c.AdditionalGuards {
 		if err := impersonate.ValidateGuardName(g.Name); err != nil {
 			return fmt.Errorf("%w: additional guard %q: %v", impersonate.ErrInvalidConfig, g.Name, err)
@@ -179,6 +178,13 @@ func (c Config[U]) Validate() error {
 			return fmt.Errorf("%w: duplicate guard %q", impersonate.ErrInvalidConfig, g.Name)
 		}
 		seen[g.Name] = true
+		allGuards = append(allGuards, g.Name)
 	}
-	return nil
+	for _, g := range c.InvalidGuards {
+		if err := impersonate.ValidateGuardName(g); err != nil {
+			return fmt.Errorf("%w: invalid guard %q: %v", impersonate.ErrInvalidConfig, g, err)
+		}
+		allGuards = append(allGuards, g)
+	}
+	return c.ToCoreConfig().ValidateForGuards(allGuards...)
 }

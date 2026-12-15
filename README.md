@@ -81,7 +81,7 @@ Follows [lab404/laravel-impersonate](https://github.com/404labfr/laravel-imperso
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 42 | 35 | 7 | 0 | 54 | 2026-12-15 |
+| full | 42 | 33 | 9 | 0 | 54 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-impersonate/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
@@ -89,10 +89,12 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 ## Differences from PHP
 
 - **`routes.http_method`:** Built-in routes register `POST /impersonate/take/{id}/{guardName?}` and `POST /impersonate/leave` with explicit session CSRF token verification (in addition to `ValidateCSRFToken`) and `Cache-Control: no-store`, rather than `GET` routes, preventing cross-site requests, link prefetches, and stale tokens from triggering identity switches.
-- **`manager.take.policy_enforcement`:** `Manager.Take` loads authoritative actor and target principals from the guard and provider, enforces `CanImpersonate()`, `CanBeImpersonated()` (failing closed when unimplemented), single-guard authentication, self/nested refusal, session regeneration on both take and leave, server-side single-use grant binding, same-origin redirect validation, and mandatory impersonator credential-change verification on leave (unless `AllowPasswordlessActors` is explicitly enabled). Refused `CanBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
+- **`controller.take`:** `TakeHandler` mirrors `ImpersonateController::take()` for authorized transitions, self/nested refusal, missing targets, and redirect overrides, but returns HTTP 403 Forbidden (rather than a 302 redirect back) when `CanBeImpersonated()` refuses the target.
+- **`manager.take.policy_enforcement`:** `Manager.Take` reloads the authoritative actor and target from their guard providers (failing closed on deleted/errored/mismatched lookups), enforces `CanImpersonate()` and `CanBeImpersonated()`, rejects multi-guard, self, and nested impersonation, regenerates sessions on both take and leave, binds leave to target, guard, session ID, single-use server-side grant, and mandatory actor credential digest (unless `AllowPasswordlessActors` is explicitly enabled), and validates redirects.
 - **`model.can_impersonate` & `model.can_be_impersonated`:** Go fails closed when a user type does not implement `ImpersonatorPolicy` or `ImpersonatablePolicy` (and no `Policy` callback is configured), whereas PHP's `Impersonate` trait defaults both methods to `true`.
+- **`helper.can_be_impersonated`:** Compares both `AuthIdentifier` and concrete Go model type to block self-impersonation (matching PHP's `isNot()` across distinct model types); two separate guards sharing the same Go user struct type cannot be distinguished by model table alone in the helper.
 - **`manager.get_impersonator_guard_using_name`:** When `guardName` is omitted on `Take`, Go normalizes the stored guard-using session key to `DefaultImpersonatorGuard` (`"web"`) instead of storing `null`, so `Leave` always binds to an explicit target guard.
-- **`listener.clear_on_login_logout`:** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation keys), and `Leave` also rejects sessions whose ID changed after an independent login; call `laravelimpersonate.Clear(r)` on custom login switches.
+- **`listener.clear_on_login_logout`:** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation keys), `laravelimpersonate` serializes concurrent requests per session cookie and revokes grants on session rotation, and `Leave` rejects sessions whose ID changed after an independent login; call `laravelimpersonate.Clear(r)` on custom login switches.
 - **`blade.directives`:** Laravel for Go renders `html/template` views rather than PHP Blade; `Package.Register` provides the equivalent `impersonating`, `canImpersonate`, and `canBeImpersonated` template functions via `app.ViewFuncs`.
 
 ## Installation and configuration
@@ -108,7 +110,7 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-32 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+33 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

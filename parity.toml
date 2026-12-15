@@ -405,12 +405,14 @@ tests = [
 [[ability]]
 id = "controller.take"
 upstream = "ImpersonateController::take($request, $id, $guardName = null)"
-status = "covered"
+status = "diverged"
 core = true
+reason = "TakeHandler mirrors ImpersonateController::take() for authorized switches, self/nested denial, missing targets, and redirect overrides, but hardens refused CanBeImpersonated() attempts to HTTP 403 Forbidden (instead of PHP's 302 redirect back) so callers receive an explicit authorization denial."
 tests = [
   "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
   "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
   "laravelimpersonate/impersonate_test.go::TestSecurityPoliciesSelfNestedDeletedAndMiddleware",
+  "laravelimpersonate/impersonate_test.go::TestSecurityRecheckRegressionsHTTP",
   "testdata/conformance/controller-and-middleware.json#controller-take-success-default",
   "testdata/conformance/controller-and-middleware.json#controller-take-self-same-guard-forbidden",
   "testdata/conformance/controller-and-middleware.json#controller-take-nested-forbidden",
@@ -485,11 +487,13 @@ tests = [
 [[ability]]
 id = "helper.can_be_impersonated"
 upstream = "can_be_impersonated(Authenticatable $user, ?string $guard = null): bool"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Go checks self-impersonation by comparing both AuthIdentifier and concrete Go model type (matching PHP's isNot() across distinct model types), whereas two separate guards sharing the same Go user struct type cannot be distinguished by model table alone in the helper."
 tests = [
   "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
   "impersonate_test.go::TestHelpersAndClear",
+  "impersonate_test.go::TestSecurityGateRegressionsCore",
   "testdata/conformance/model-and-helpers.json#helpers-authenticated-admin",
   "testdata/conformance/model-and-helpers.json#helpers-while-impersonating",
 ]

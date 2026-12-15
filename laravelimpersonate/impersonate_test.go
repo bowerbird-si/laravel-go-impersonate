@@ -1039,6 +1039,249 @@ func TestWebGuardQuietLoginAndLogout(t *testing.T) {
 	}
 }
 
+func TestSecurityRecheckRegressionsHTTP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("webGuard ignores caller context auth identity and binds to its request", func(t *testing.T) {
+		users := newTestUserStore()
+		adminUser, _ := users.Find(context.Background(), "1")
+		var directTakeErr error
+
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"APP_URL":        "https://app.example.test",
+				"SESSION_DRIVER": "memory",
+			}),
+			Users: []laravel.UserProvider{laravel.Users[testUser](users)},
+			Packages: []laravel.Package{
+				laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) {
+					cfg.Users = users
+				}),
+			},
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[testUser]{})
+			},
+			Routes: laravel.Routes{
+				Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+					route.Post("/test-login/{id}", func(r *web.Request) *web.Response {
+						u, _ := users.Find(r.Context(), r.PathValue("id"))
+						_ = auth.Login(r, u, false)
+						return web.Text("ok")
+					})
+					route.Post("/spoof-ctx-take", func(r *web.Request) *web.Response {
+						mgr, err := laravelimpersonate.Manager[testUser](r)
+						if err != nil {
+							return web.Fail(err)
+						}
+						// Request is authenticated as member (ID 2), but caller passes a
+						// fabricated context carrying admin (ID 1) to Manager.Take.
+						spoofedCtx := auth.WithUser(context.Background(), adminUser)
+						target, _ := users.Find(r.Context(), "2")
+						directTakeErr = mgr.Take(spoofedCtx, *adminUser, *target, "web")
+						return web.Text("done")
+					})
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+
+		b := newBrowser(app)
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/2", url.Values{"_token": {tok}}, nil)
+		tok = b.csrfToken(t)
+		b.do(http.MethodPost, "/spoof-ctx-take", url.Values{"_token": {tok}}, nil)
+		if !errors.Is(directTakeErr, impersonate.ErrUnauthenticated) {
+			t.Fatalf("spoofed ctx Take err = %v, want ErrUnauthenticated", directTakeErr)
+		}
+	})
+
+	t.Run("concurrent POST /logout prevents in-flight POST /impersonate/leave from resurrecting actor", func(t *testing.T) {
+		users := newTestUserStore()
+		logoutEntered := make(chan struct{})
+		releaseLogout := make(chan struct{})
+
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"APP_URL":        "https://app.example.test",
+				"SESSION_DRIVER": "memory",
+			}),
+			Users: []laravel.UserProvider{laravel.Users[testUser](users)},
+			Packages: []laravel.Package{
+				laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) {
+					cfg.Users = users
+					cfg.RegisterRoutes = true
+				}),
+			},
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[testUser]{})
+			},
+			Routes: laravel.Routes{
+				Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+					route.Get("/whoami", func(r *web.Request) *web.Response {
+						if auth.ID(r) == "" {
+							return web.Text("guest")
+						}
+						return web.Text("user=" + auth.ID(r))
+					})
+					route.Post("/test-login/{id}", func(r *web.Request) *web.Response {
+						u, _ := users.Find(r.Context(), r.PathValue("id"))
+						_ = auth.Login(r, u, false)
+						return web.Text("ok")
+					})
+					route.Post("/logout", func(r *web.Request) *web.Response {
+						close(logoutEntered)
+						<-releaseLogout
+						auth.Logout(r)
+						return web.Text("logged-out")
+					})
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+
+		b := newBrowser(app)
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil)
+		tok = b.csrfToken(t)
+		if r := b.do(http.MethodPost, "/impersonate/take/2", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+			t.Fatalf("take = %d", r.Code)
+		}
+		tok = b.csrfToken(t)
+
+		// Snapshot identical cookies for both concurrent requests.
+		cookieHeader := ""
+		for _, c := range b.cookies {
+			if cookieHeader != "" {
+				cookieHeader += "; "
+			}
+			cookieHeader += c.Name + "=" + c.Value
+		}
+
+		makeReq := func(path string) *http.Request {
+			body := url.Values{"_token": {tok}}.Encode()
+			req := httptest.NewRequest(http.MethodPost, "https://app.example.test"+path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Cookie", cookieHeader)
+			return req
+		}
+
+		logoutRec := httptest.NewRecorder()
+		leaveRec := httptest.NewRecorder()
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			app.ServeHTTP(logoutRec, makeReq("/logout"))
+		}()
+
+		// Wait until /logout holds the session lock and has entered its handler,
+		// then fire concurrent /impersonate/leave with the same session cookie.
+		<-logoutEntered
+		go func() {
+			defer wg.Done()
+			app.ServeHTTP(leaveRec, makeReq("/impersonate/leave"))
+		}()
+
+		// Release /logout so it finishes auth.Logout + session save.
+		close(releaseLogout)
+		wg.Wait()
+
+		if logoutRec.Code != http.StatusOK {
+			t.Fatalf("logout status = %d", logoutRec.Code)
+		}
+		if leaveRec.Code != http.StatusForbidden {
+			t.Fatalf("concurrent leave after logout = %d, want 403 (must not resurrect actor)", leaveRec.Code)
+		}
+		// Apply cookies from the leave response (if any) and verify the browser is guest.
+		for _, c := range leaveRec.Result().Cookies() {
+			if c.MaxAge < 0 {
+				delete(b.cookies, c.Name)
+			} else {
+				b.cookies[c.Name] = c
+			}
+		}
+		if who := b.do(http.MethodGet, "/whoami", nil, nil).Body.String(); who != "guest" {
+			t.Fatalf("whoami after concurrent logout+leave = %q, want guest", who)
+		}
+	})
+
+	t.Run("Service.CoreConfig and State.CoreConfig clone AdditionalRememberPrefixes and quarantined session stays protected", func(t *testing.T) {
+		users := newTestUserStore()
+		var serviceCloneSafe, stateCloneSafe bool
+
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"APP_URL":        "https://app.example.test",
+				"SESSION_DRIVER": "memory",
+			}),
+			Users: []laravel.UserProvider{laravel.Users[testUser](users)},
+			Packages: []laravel.Package{
+				laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) {
+					cfg.Users = users
+					cfg.RememberPrefix = "custom_remember"
+				}),
+			},
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[testUser]{})
+			},
+			Routes: laravel.Routes{
+				Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+					route.Get("/check-clone", func(r *web.Request) *web.Response {
+						c1 := laravelimpersonate.From[testUser](r).CoreConfig()
+						c1.AdditionalRememberPrefixes[0] = "mutated"
+						c2 := laravelimpersonate.From[testUser](r).CoreConfig()
+						serviceCloneSafe = c2.AdditionalRememberPrefixes[0] == impersonate.DefaultRememberPrefix
+
+						s1 := laravelimpersonate.StateFrom(r).CoreConfig()
+						s1.AdditionalRememberPrefixes[0] = "mutated"
+						s2 := laravelimpersonate.StateFrom(r).CoreConfig()
+						stateCloneSafe = s2.AdditionalRememberPrefixes[0] == impersonate.DefaultRememberPrefix
+						return web.Text("ok")
+					})
+					route.Post("/quarantine", func(r *web.Request) *web.Response {
+						r.Session().Put("_impersonate_quarantined", true)
+						return web.Text("ok")
+					})
+					route.Middleware(laravelimpersonate.ProtectFromImpersonation{Abort: true}).
+						Get("/protected", func(*web.Request) *web.Response {
+							return web.Text("secret")
+						})
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+
+		b := newBrowser(app)
+		if r := b.do(http.MethodGet, "/check-clone", nil, nil); r.Code != http.StatusOK {
+			t.Fatalf("check-clone = %d", r.Code)
+		}
+		if !serviceCloneSafe || !stateCloneSafe {
+			t.Fatalf("CoreConfig slice clone failed: service=%v state=%v", serviceCloneSafe, stateCloneSafe)
+		}
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/quarantine", url.Values{"_token": {tok}}, nil)
+		if r := b.do(http.MethodGet, "/protected", nil, nil); r.Code != http.StatusForbidden {
+			t.Fatalf("quarantined session on protected route = %d, want 403", r.Code)
+		}
+	})
+}
+
 // Compile-time check that fstest.MapFS satisfies fs.FS.
 var _ fs.FS = fstest.MapFS{}
 var _ *session.Session = nil

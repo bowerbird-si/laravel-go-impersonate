@@ -134,19 +134,33 @@ func (l laravelSession) Invalidate() error {
 // laravelCookieSealer encrypts saved remember-me cookie values at rest using
 // the Laravel application's APP_KEY encrypter so server-side session stores
 // with SESSION_ENCRYPT=false never persist plaintext remember credentials.
+// If encryption is unavailable, Seal and Open fail closed instead of falling
+// back to plaintext storage.
 type laravelCookieSealer struct {
 	encrypter *crypt.Encrypter
+	initErr   error
+}
+
+func newLaravelCookieSealer(r *web.Request) laravelCookieSealer {
+	enc, err := crypt.From(r)
+	if err != nil || enc == nil {
+		if err == nil {
+			err = errors.New("application encrypter is unavailable")
+		}
+		return laravelCookieSealer{initErr: err}
+	}
+	return laravelCookieSealer{encrypter: enc}
 }
 
 func (s laravelCookieSealer) Seal(plaintext string) (string, error) {
-	if s.encrypter == nil {
-		return "", errors.New("laravelimpersonate: application encrypter is unavailable")
+	if s.initErr != nil || s.encrypter == nil {
+		return "", fmt.Errorf("%w: %v", impersonate.ErrRememberSealRequired, s.initErr)
 	}
 	return s.encrypter.EncryptString(rememberSealPrefix + plaintext), nil
 }
 
 func (s laravelCookieSealer) Open(ciphertext string) (string, bool) {
-	if s.encrypter == nil {
+	if s.initErr != nil || s.encrypter == nil || ciphertext == "" {
 		return "", false
 	}
 	plain, err := s.encrypter.DecryptString(ciphertext)
@@ -200,7 +214,7 @@ func (g *webGuard[U]) Name() string {
 	return impersonate.DefaultImpersonatorGuard
 }
 
-func (g *webGuard[U]) Check(ctx context.Context) bool {
+func (g *webGuard[U]) Check(_ context.Context) bool {
 	g.mu.Lock()
 	if g.loggedOut {
 		g.mu.Unlock()
@@ -210,12 +224,13 @@ func (g *webGuard[U]) Check(ctx context.Context) bool {
 		g.mu.Unlock()
 		return true
 	}
+	reqCtx := g.req.Context()
 	g.mu.Unlock()
 
-	return auth.ID(ctx) != ""
+	return auth.ID(reqCtx) != ""
 }
 
-func (g *webGuard[U]) User(ctx context.Context) impersonate.User {
+func (g *webGuard[U]) User(_ context.Context) impersonate.User {
 	g.mu.Lock()
 	if g.loggedOut {
 		g.mu.Unlock()
@@ -226,12 +241,13 @@ func (g *webGuard[U]) User(ctx context.Context) impersonate.User {
 		g.mu.Unlock()
 		return copied
 	}
+	reqCtx := g.req.Context()
 	g.mu.Unlock()
 
-	if auth.ID(ctx) == "" {
+	if auth.ID(reqCtx) == "" {
 		return nil
 	}
-	u := auth.User[U](ctx)
+	u := auth.User[U](reqCtx)
 	if u == nil {
 		return nil
 	}

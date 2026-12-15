@@ -118,6 +118,11 @@ type Config struct {
 	// [CredentialVersionProvider] to impersonate. Defaults to false (fail closed)
 	// so every restorable actor is bound to a credential version.
 	AllowPasswordlessActors bool
+
+	// RequireSealedRememberCookies fails closed with [ErrRememberSealRequired]
+	// if remember-me cookies must be saved in session and no [CookieSealer] is
+	// configured. Enabled automatically by the laravelimpersonate adapter.
+	RequireSealedRememberCookies bool
 }
 
 // DefaultConfig returns a [Config] populated with the exact defaults of
@@ -170,10 +175,28 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Clone returns a deep copy of c with independent slice storage so mutating
+// the returned value cannot affect the original configuration.
+func (c Config) Clone() Config {
+	if len(c.AdditionalRememberPrefixes) > 0 {
+		cp := make([]string, len(c.AdditionalRememberPrefixes))
+		copy(cp, c.AdditionalRememberPrefixes)
+		c.AdditionalRememberPrefixes = cp
+	}
+	return c
+}
+
 // Validate checks that every configuration value is well-formed, does not
 // overlap reserved framework/package session namespaces or dot-addressed paths,
 // does not collide with another key, and is safe against redirect injection.
 func (c Config) Validate() error {
+	return c.ValidateForGuards(c.DefaultImpersonatorGuard)
+}
+
+// ValidateForGuards runs [Config.Validate] and additionally checks that derived
+// password-hash session keys for every listed guard name are valid and do not
+// collide with impersonation keys or reserved namespaces.
+func (c Config) ValidateForGuards(guards ...string) error {
 	for _, item := range []struct {
 		name string
 		val  string
@@ -199,6 +222,9 @@ func (c Config) Validate() error {
 		if isReservedSessionKey(extra) {
 			return fmt.Errorf("%w: additional_remember_prefix %q overlaps a reserved session namespace", ErrInvalidConfig, extra)
 		}
+		if strings.HasPrefix(extra, DefaultPasswordHashSessionPrefix) {
+			return fmt.Errorf("%w: additional_remember_prefix %q overlaps reserved prefix %q", ErrInvalidConfig, extra, DefaultPasswordHashSessionPrefix)
+		}
 	}
 
 	if err := ValidateGuardName(c.DefaultImpersonatorGuard); err != nil {
@@ -223,24 +249,43 @@ func (c Config) Validate() error {
 		seen[item.val] = item.name
 	}
 
-	// Ensure resolved password hash key for default guard does not collide with
-	// impersonation session keys or reserved namespaces.
-	if defaultHashKey := c.PasswordHashKey(c.DefaultImpersonatorGuard); defaultHashKey != "" {
-		if err := ValidateSessionKey(defaultHashKey); err != nil {
-			return fmt.Errorf("%w: password_hash_key(%s): %v", ErrInvalidConfig, c.DefaultImpersonatorGuard, err)
-		}
-		if prev, exists := seen[defaultHashKey]; exists {
-			return fmt.Errorf("%w: password_hash_key(%s) collides with %s (%q)", ErrInvalidConfig, c.DefaultImpersonatorGuard, prev, defaultHashKey)
-		}
-		if isReservedSessionKey(defaultHashKey) {
-			return fmt.Errorf("%w: password_hash_key(%s) overlaps a reserved session namespace", ErrInvalidConfig, c.DefaultImpersonatorGuard)
-		}
-	}
-
-	// Also reject password_hash_prefix matching a prefix of any impersonation key.
+	// Reserve both the configured password_hash_prefix and Laravel's built-in
+	// "password_hash_" namespace for all impersonation session keys.
 	for _, item := range keys[:4] {
 		if strings.HasPrefix(item.val, c.PasswordHashPrefix) {
 			return fmt.Errorf("%w: %s (%q) collides with password_hash_prefix (%q)", ErrInvalidConfig, item.name, item.val, c.PasswordHashPrefix)
+		}
+		if strings.HasPrefix(item.val, DefaultPasswordHashSessionPrefix) {
+			return fmt.Errorf("%w: %s (%q) overlaps reserved prefix %q", ErrInvalidConfig, item.name, item.val, DefaultPasswordHashSessionPrefix)
+		}
+	}
+
+	// Ensure derived password-hash keys for the default guard and every supplied
+	// guard do not collide with impersonation session keys or reserved namespaces.
+	allGuards := make([]string, 0, len(guards)+1)
+	allGuards = append(allGuards, c.DefaultImpersonatorGuard)
+	allGuards = append(allGuards, guards...)
+	checkedGuards := make(map[string]bool, len(allGuards))
+	for _, g := range allGuards {
+		if g == "" || checkedGuards[g] {
+			continue
+		}
+		checkedGuards[g] = true
+		if err := ValidateGuardName(g); err != nil {
+			return fmt.Errorf("%w: guard %q: %v", ErrInvalidConfig, g, err)
+		}
+		hashKey := c.PasswordHashKey(g)
+		if hashKey == "" {
+			continue
+		}
+		if err := ValidateSessionKey(hashKey); err != nil {
+			return fmt.Errorf("%w: password_hash_key(%s): %v", ErrInvalidConfig, g, err)
+		}
+		if prev, exists := seen[hashKey]; exists {
+			return fmt.Errorf("%w: password_hash_key(%s) collides with %s (%q)", ErrInvalidConfig, g, prev, hashKey)
+		}
+		if isReservedSessionKey(hashKey) {
+			return fmt.Errorf("%w: password_hash_key(%s) overlaps a reserved session namespace", ErrInvalidConfig, g)
 		}
 	}
 

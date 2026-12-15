@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -84,7 +85,7 @@ func NewManager(cfg Config, session Session, guards GuardRegistry, opts ...Optio
 		return nil, fmt.Errorf("%w: guard registry is required", ErrInvalidConfig)
 	}
 	cfg = cfg.withDefaults()
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateForGuards(guards.GuardNames()...); err != nil {
 		return nil, err
 	}
 
@@ -101,9 +102,16 @@ func NewManager(cfg Config, session Session, guards GuardRegistry, opts ...Optio
 	return m, nil
 }
 
-// Config returns a copy of the manager's validated configuration.
+// Config returns an isolated copy of the manager's validated configuration.
 func (m *Manager) Config() Config {
-	return m.config.withDefaults()
+	return m.config.Clone()
+}
+
+// IsQuarantined reports whether the session was quarantined because a
+// fail-closed cleanup or rollback could not confirm that the target guard was
+// logged out and the session rotated.
+func (m *Manager) IsQuarantined() bool {
+	return m.sessionExists(quarantinedSessionKey)
 }
 
 // SessionKey returns the configured session key for the impersonator ID.
@@ -350,15 +358,25 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 		return &GuardError{Kind: ErrMissingUserProvider, Guard: currentGuardName}
 	}
 
-	// Authoritative actor comes from the authenticated guard (and provider when
-	// resolvable), NEVER from caller-supplied struct fields.
+	// Authoritative actor MUST come from the active guard's provider (never
+	// silently falling back to a stale guard snapshot when the provider rejects,
+	// deletes, or returns a mismatched actor).
 	guardUser := fromGuard.User(ctx)
 	if guardUser == nil || guardUser.AuthIdentifier() != fromID {
 		return ErrUnauthenticated
 	}
-	actor := guardUser
-	if loaded, loadErr := fromGuard.FindUserByID(ctx, fromID); loadErr == nil && loaded != nil && loaded.AuthIdentifier() == fromID {
-		actor = loaded
+	actor, loadErr := fromGuard.FindUserByID(ctx, fromID)
+	if loadErr != nil {
+		if errors.Is(loadErr, ErrUserNotFound) {
+			return ErrUnauthenticated
+		}
+		return loadErr
+	}
+	if actor == nil {
+		return ErrUnauthenticated
+	}
+	if actor.AuthIdentifier() != fromID {
+		return ErrCorruptState
 	}
 
 	// Block self-impersonation on the same guard.
@@ -416,6 +434,9 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 		if checker, ok := m.cookies.(CookieQueueChecker); ok && !checker.HasCookieQueue() {
 			return ErrNoCookieQueue
 		}
+		if m.sealer == nil && m.config.RequireSealedRememberCookies {
+			return ErrRememberSealRequired
+		}
 	}
 	var sealedCookies []RememberCookie
 	if len(savedCookies) > 0 {
@@ -437,6 +458,9 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 	preSessionID := m.currentSessionID()
 	var grantToken string
 	if m.grants != nil {
+		if preSessionID == "" {
+			return ErrCorruptState
+		}
 		claimed, claimErr := m.grants.ClaimSourceSession(ctx, preSessionID)
 		if claimErr != nil {
 			return claimErr
@@ -470,13 +494,9 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 	}
 	if err := toGuard.QuietLogin(ctx, target); err != nil {
 		releaseClaim()
-		// Attempt rollback; if rollback fails, quarantine/invalidate the session
-		// so we never leave an unknown identity without protection markers.
-		if rbErr := fromGuard.QuietLogin(ctx, actor); rbErr != nil {
-			m.quarantineOrInvalidate(ctx, currentGuardName, guardName)
-			return fmt.Errorf("%v (rollback failed: %v)", err, rbErr)
+		if !m.rollbackFailedTake(ctx, currentGuardName, guardName, fromGuard, toGuard, actor, fromID) {
+			return fmt.Errorf("%v (rollback incomplete; session quarantined)", err)
 		}
-		m.clearAllSessionKeys()
 		return err
 	}
 
@@ -484,6 +504,11 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 
 	// Create server-side single-use grant before finalizing session markers.
 	if m.grants != nil {
+		if postSessionID == "" {
+			releaseClaim()
+			m.rollbackFailedTake(ctx, currentGuardName, guardName, fromGuard, toGuard, actor, fromID)
+			return ErrCorruptState
+		}
 		grant := Grant{
 			Token:             grantToken,
 			SourceSessionID:   preSessionID,
@@ -496,9 +521,8 @@ func (m *Manager) takeByID(ctx context.Context, fromID, targetID, guardName stri
 		}
 		if err := m.grants.Create(ctx, grant); err != nil {
 			releaseClaim()
-			_ = toGuard.QuietLogout(ctx)
-			if rbErr := fromGuard.QuietLogin(ctx, actor); rbErr != nil {
-				m.quarantineOrInvalidate(ctx, currentGuardName, guardName)
+			if !m.rollbackFailedTake(ctx, currentGuardName, guardName, fromGuard, toGuard, actor, fromID) {
+				return fmt.Errorf("%v (rollback incomplete; session quarantined)", err)
 			}
 			return err
 		}
@@ -590,10 +614,12 @@ func (m *Manager) Leave(ctx context.Context) error {
 		return ErrCorruptState
 	}
 
-	// Verify session ID continuity (detects out-of-band login that regenerated the session).
+	// Verify session ID continuity (detects out-of-band login that regenerated
+	// the session). Never silently skip when either a bound session ID or a
+	// GrantStore is present.
 	currentSessID := m.currentSessionID()
-	if currentSessID != "" {
-		if expectedSessionID == "" || subtle.ConstantTimeCompare([]byte(expectedSessionID), []byte(currentSessID)) != 1 {
+	if expectedSessionID != "" || m.grants != nil || currentSessID != "" {
+		if currentSessID == "" || expectedSessionID == "" || subtle.ConstantTimeCompare([]byte(expectedSessionID), []byte(currentSessID)) != 1 {
 			m.failClosedCleanup(ctx, usingGuardName, grantToken)
 			return ErrCorruptState
 		}
@@ -615,8 +641,9 @@ func (m *Manager) Leave(ctx context.Context) error {
 			grant.ImpersonatorGuard != impersonatorGuardName ||
 			grant.TargetID != expectedTargetID ||
 			grant.TargetGuard != usingGuardName ||
+			grant.SessionID == "" ||
 			subtle.ConstantTimeCompare([]byte(grant.ActorCredDigest), []byte(expectedDigest)) != 1 ||
-			(currentSessID != "" && subtle.ConstantTimeCompare([]byte(grant.SessionID), []byte(currentSessID)) != 1) {
+			subtle.ConstantTimeCompare([]byte(grant.SessionID), []byte(currentSessID)) != 1 {
 			m.failClosedCleanup(ctx, usingGuardName, grantToken)
 			return ErrCorruptState
 		}
@@ -752,6 +779,33 @@ func (m *Manager) clearImpersonationKeys() {
 	m.session.Forget(m.config.AllSessionKeys()...)
 }
 
+// rollbackFailedTake attempts to undo a partially applied Take transition. It
+// logs out toGuard (even if toGuard.QuietLogin returned an error after mutating
+// state), restores actor on fromGuard, and verifies that actor on fromGuardName
+// is the sole authenticated principal. If ANY step or post-condition fails, it
+// retains quarantine via quarantineOrInvalidate so ProtectFromImpersonation
+// stays engaged rather than leaving a target authenticated without markers.
+func (m *Manager) rollbackFailedTake(ctx context.Context, fromGuardName, toGuardName string, fromGuard, toGuard Guard, actor User, actorID string) bool {
+	logoutErr := toGuard.QuietLogout(ctx)
+	rbErr := fromGuard.QuietLogin(ctx, actor)
+	if logoutErr != nil || rbErr != nil {
+		m.quarantineOrInvalidate(ctx, fromGuardName, toGuardName)
+		return false
+	}
+	active := m.authenticatedGuards(ctx)
+	if len(active) != 1 || active[0] != fromGuardName {
+		m.quarantineOrInvalidate(ctx, fromGuardName, toGuardName)
+		return false
+	}
+	u := fromGuard.User(ctx)
+	if u == nil || u.AuthIdentifier() != actorID {
+		m.quarantineOrInvalidate(ctx, fromGuardName, toGuardName)
+		return false
+	}
+	m.clearAllSessionKeys()
+	return true
+}
+
 // failClosedCleanup revokes any server-side grant, attempts to log out every
 // authenticated guard (including usingGuardName), and invalidates the session.
 // If the session cannot be invalidated and any guard logout or regeneration
@@ -878,10 +932,25 @@ func (m *Manager) CanBeImpersonated(ctx context.Context, target User, guardName 
 		return false
 	}
 	targetID := target.AuthIdentifier()
-	if targetID == "" || (current.AuthIdentifier() == targetID && resolvedName != "") {
+	if targetID == "" {
+		return false
+	}
+	if current.AuthIdentifier() == targetID && resolvedName != "" && sameModelType(current, target) {
 		return false
 	}
 	return m.policy.allowTarget(ctx, target)
+}
+
+func sameModelType(a, b any) bool {
+	ta := reflect.TypeOf(a)
+	tb := reflect.TypeOf(b)
+	for ta != nil && ta.Kind() == reflect.Pointer {
+		ta = ta.Elem()
+	}
+	for tb != nil && tb.Kind() == reflect.Pointer {
+		tb = tb.Elem()
+	}
+	return ta == tb
 }
 
 // IsImpersonatingOnGuard reports whether a user is authenticated on guardName

@@ -81,6 +81,11 @@ var (
 	// ErrNoCookieQueue reports that a remember-me cookie must be isolated on
 	// Take, but no working response cookie queue is attached.
 	ErrNoCookieQueue = errors.New("impersonate: response cookie queue is required to isolate remember-me cookies")
+
+	// ErrRememberSealRequired reports that RequireSealedRememberCookies is
+	// enabled, a remember-me cookie must be stored in session, and no working
+	// CookieSealer is configured.
+	ErrRememberSealRequired = errors.New("impersonate: cookie sealer is required to store remember-me cookies")
 )
 
 // GuardError wraps [ErrMissingUserProvider] or [ErrInvalidUserProvider] with
