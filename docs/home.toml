@@ -28,7 +28,7 @@ text = "Ships a zero-dependency core package (impersonate) plus in-memory fakes 
 
 [[example]]
 title = "Register the package, routes, and middleware"
-text = "Install laravelimpersonate.New[User](), mount CSRF-protected POST routes, and guard sensitive routes with ProtectFromImpersonation."
+text = "Install `laravelimpersonate.New[User]()`, mount CSRF-protected POST routes, and guard sensitive routes with `ProtectFromImpersonation`."
 lang = "go"
 code = '''
 opts := laravel.Options{
@@ -53,7 +53,7 @@ opts := laravel.Options{
 
 [[example]]
 title = "Listen for TakeImpersonation and LeaveImpersonation"
-text = "Subscribe to lifecycle events in laravel.Options.Listeners to write an audit trail."
+text = "Subscribe to lifecycle events in `laravel.Options.Listeners` to write an audit trail."
 lang = "go"
 code = '''
 Listeners: []laravel.Listener{
@@ -69,7 +69,7 @@ Listeners: []laravel.Listener{
 
 [[example]]
 title = "Use the stdlib-only core manager"
-text = "Exercise take and leave directly in any Go service or test using impersonate and impersonatetest."
+text = "Exercise take and leave directly in any Go service or test using `impersonate` and `impersonatetest`."
 lang = "go"
 code = '''
 admin := &impersonatetest.User{ID: "1", Name: "Admin", PasswordHash: "hash-admin-1", AllowTake: true}
