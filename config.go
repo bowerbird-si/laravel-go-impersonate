@@ -46,6 +46,29 @@ const (
 	maxRedirectLen  = 2048
 )
 
+// Internal session keys owned by the package (reserved from user config).
+const (
+	actorCredentialSessionKey = "_impersonate_actor_credential"
+	targetIDSessionKey        = "_impersonate_target_id"
+	sessionIDBindingKey       = "_impersonate_session_id"
+	grantTokenSessionKey      = "_impersonate_grant"
+	quarantinedSessionKey     = "_impersonate_quarantined"
+)
+
+// reservedSessionPrefixes are Laravel framework and package-owned session
+// namespaces that custom session keys must never overwrite.
+var reservedSessionPrefixes = []string{
+	"_auth",
+	"_old_input",
+	"_impersonate",
+	"laravel-impersonate:",
+}
+
+var reservedSessionExact = map[string]bool{
+	"errors": true,
+	"url":    true,
+}
+
 // Config holds the impersonation settings mirroring config/laravel-impersonate.php.
 // Construct a baseline with [DefaultConfig] and customize fields as needed.
 type Config struct {
@@ -77,6 +100,11 @@ type Config struct {
 	// restored on Leave. Defaults to "remember_web".
 	RememberPrefix string
 
+	// AdditionalRememberPrefixes lists extra remember-cookie name prefixes that
+	// must also be isolated on Take and restored on Leave (for example
+	// "remember_web" when RememberPrefix is customized).
+	AdditionalRememberPrefixes []string
+
 	// PasswordHashPrefix is the session key prefix used to maintain per-guard
 	// password hashes across Take and Leave transitions when PasswordHashKeyFunc
 	// is nil. Defaults to "password_hash_".
@@ -85,6 +113,11 @@ type Config struct {
 	// PasswordHashKeyFunc optionally overrides how the password-hash session key
 	// is derived for a given guard name. When nil, PasswordHashPrefix + guard is used.
 	PasswordHashKeyFunc func(guard string) string
+
+	// AllowPasswordlessActors permits actors without a password hash or
+	// [CredentialVersionProvider] to impersonate. Defaults to false (fail closed)
+	// so every restorable actor is bound to a credential version.
+	AllowPasswordlessActors bool
 }
 
 // DefaultConfig returns a [Config] populated with the exact defaults of
@@ -129,11 +162,17 @@ func (c Config) withDefaults() Config {
 	if c.PasswordHashPrefix == "" {
 		c.PasswordHashPrefix = DefaultPasswordHashSessionPrefix
 	}
+	if len(c.AdditionalRememberPrefixes) > 0 {
+		cp := make([]string, len(c.AdditionalRememberPrefixes))
+		copy(cp, c.AdditionalRememberPrefixes)
+		c.AdditionalRememberPrefixes = cp
+	}
 	return c
 }
 
-// Validate checks that every configuration value is well-formed, non-colliding,
-// and safe against redirect or header injection.
+// Validate checks that every configuration value is well-formed, does not
+// overlap reserved framework/package session namespaces or dot-addressed paths,
+// does not collide with another key, and is safe against redirect injection.
 func (c Config) Validate() error {
 	for _, item := range []struct {
 		name string
@@ -148,24 +187,61 @@ func (c Config) Validate() error {
 		if err := ValidateSessionKey(item.val); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrInvalidConfig, item.name, err)
 		}
+		if isReservedSessionKey(item.val) {
+			return fmt.Errorf("%w: %s (%q) overlaps a reserved session namespace", ErrInvalidConfig, item.name, item.val)
+		}
+	}
+
+	for _, extra := range c.AdditionalRememberPrefixes {
+		if err := ValidateSessionKey(extra); err != nil {
+			return fmt.Errorf("%w: additional_remember_prefix %q: %v", ErrInvalidConfig, extra, err)
+		}
+		if isReservedSessionKey(extra) {
+			return fmt.Errorf("%w: additional_remember_prefix %q overlaps a reserved session namespace", ErrInvalidConfig, extra)
+		}
 	}
 
 	if err := ValidateGuardName(c.DefaultImpersonatorGuard); err != nil {
 		return fmt.Errorf("%w: default_impersonator_guard: %v", ErrInvalidConfig, err)
 	}
 
-	keys := map[string]string{
-		"session_key":         c.SessionKey,
-		"session_guard":       c.SessionGuard,
-		"session_guard_using": c.SessionGuardUsing,
-		"remember_prefix":     c.RememberPrefix,
+	keys := []struct {
+		name string
+		val  string
+	}{
+		{"session_key", c.SessionKey},
+		{"session_guard", c.SessionGuard},
+		{"session_guard_using", c.SessionGuardUsing},
+		{"remember_prefix", c.RememberPrefix},
+		{"password_hash_prefix", c.PasswordHashPrefix},
 	}
 	seen := make(map[string]string, len(keys))
-	for name, val := range keys {
-		if prev, exists := seen[val]; exists {
-			return fmt.Errorf("%w: %s collides with %s (%q)", ErrInvalidConfig, name, prev, val)
+	for _, item := range keys {
+		if prev, exists := seen[item.val]; exists {
+			return fmt.Errorf("%w: %s collides with %s (%q)", ErrInvalidConfig, item.name, prev, item.val)
 		}
-		seen[val] = name
+		seen[item.val] = item.name
+	}
+
+	// Ensure resolved password hash key for default guard does not collide with
+	// impersonation session keys or reserved namespaces.
+	if defaultHashKey := c.PasswordHashKey(c.DefaultImpersonatorGuard); defaultHashKey != "" {
+		if err := ValidateSessionKey(defaultHashKey); err != nil {
+			return fmt.Errorf("%w: password_hash_key(%s): %v", ErrInvalidConfig, c.DefaultImpersonatorGuard, err)
+		}
+		if prev, exists := seen[defaultHashKey]; exists {
+			return fmt.Errorf("%w: password_hash_key(%s) collides with %s (%q)", ErrInvalidConfig, c.DefaultImpersonatorGuard, prev, defaultHashKey)
+		}
+		if isReservedSessionKey(defaultHashKey) {
+			return fmt.Errorf("%w: password_hash_key(%s) overlaps a reserved session namespace", ErrInvalidConfig, c.DefaultImpersonatorGuard)
+		}
+	}
+
+	// Also reject password_hash_prefix matching a prefix of any impersonation key.
+	for _, item := range keys[:4] {
+		if strings.HasPrefix(item.val, c.PasswordHashPrefix) {
+			return fmt.Errorf("%w: %s (%q) collides with password_hash_prefix (%q)", ErrInvalidConfig, item.name, item.val, c.PasswordHashPrefix)
+		}
 	}
 
 	if err := ValidateRedirectTarget(c.TakeRedirectTo); err != nil {
@@ -176,6 +252,18 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+func isReservedSessionKey(key string) bool {
+	if reservedSessionExact[key] {
+		return true
+	}
+	for _, prefix := range reservedSessionPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // PasswordHashKey returns the session key that stores the password hash or
@@ -192,6 +280,35 @@ func (c Config) PasswordHashKey(guard string) string {
 		prefix = DefaultPasswordHashSessionPrefix
 	}
 	return prefix + guard
+}
+
+// AllSessionKeys returns every session key managed by this configuration,
+// including internal binding and quarantine markers.
+func (c Config) AllSessionKeys() []string {
+	return []string{
+		c.SessionKey,
+		c.SessionGuard,
+		c.SessionGuardUsing,
+		c.RememberPrefix,
+		actorCredentialSessionKey,
+		targetIDSessionKey,
+		sessionIDBindingKey,
+		grantTokenSessionKey,
+		quarantinedSessionKey,
+	}
+}
+
+func (c Config) rememberPrefixes() []string {
+	out := make([]string, 0, 1+len(c.AdditionalRememberPrefixes))
+	if c.RememberPrefix != "" {
+		out = append(out, c.RememberPrefix)
+	}
+	for _, extra := range c.AdditionalRememberPrefixes {
+		if extra != "" && extra != c.RememberPrefix {
+			out = append(out, extra)
+		}
+	}
+	return out
 }
 
 // ValidateGuardName checks that guard is a safe ASCII guard identifier
@@ -231,15 +348,16 @@ func ValidateUserID(id string) error {
 	return nil
 }
 
-// ValidateSessionKey checks that key is non-empty, bounded, and contains no
-// whitespace or control characters.
+// ValidateSessionKey checks that key is non-empty, bounded, contains no
+// whitespace or control characters, and contains no '.' (preventing
+// parent/child collisions in dot-addressed session stores).
 func ValidateSessionKey(key string) error {
 	if key == "" || len(key) > maxKeyLen {
 		return ErrInvalidConfig
 	}
 	for i := 0; i < len(key); i++ {
 		b := key[i]
-		if b <= 0x20 || b == 0x7f {
+		if b <= 0x20 || b == 0x7f || b == '.' {
 			return ErrInvalidConfig
 		}
 	}
@@ -251,8 +369,7 @@ func ValidateSessionKey(key string) error {
 //   - "back"
 //   - a safe relative path starting with "/" (rejecting "//", backslashes, and
 //     control characters)
-//   - a named route token composed of [A-Za-z0-9._:-] (never containing "://" or
-//     control characters)
+//   - a named route token composed of [A-Za-z0-9._-]
 func ValidateRedirectTarget(target string) error {
 	if target == "" || len(target) > maxRedirectLen {
 		return ErrInvalidRedirect
@@ -266,8 +383,6 @@ func ValidateRedirectTarget(target string) error {
 	if strings.HasPrefix(target, "/") {
 		return ValidateRedirectURI(target)
 	}
-	// Named route check: allow only safe route-name tokens (never URL schemes
-	// such as "http://", "javascript:", or paths with query/fragment characters).
 	for i := 0; i < len(target); i++ {
 		b := target[i]
 		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'

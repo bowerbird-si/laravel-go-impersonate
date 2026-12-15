@@ -1,10 +1,14 @@
 package laravelimpersonate
 
 import (
+	"crypto/subtle"
 	"errors"
 	"net/http"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/cookie"
+	"go.laravel.com/crypt"
+	"go.laravel.com/middleware"
 	"go.laravel.com/routing"
 	"go.laravel.com/urls"
 	"go.laravel.com/web"
@@ -26,20 +30,32 @@ func Routes[U auth.Authenticatable](route *routing.Router) {
 }
 
 // TakeHandler returns the HTTP handler for POST /impersonate/take/{id}/{guardName?}.
+// In addition to Laravel's web CSRF middleware, TakeHandler explicitly enforces
+// POST and validates the current session CSRF token (rejecting stale or missing
+// tokens even when Sec-Fetch-Site: same-origin is sent).
 //
 // PHP equivalent: Lab404\Impersonate\Controllers\ImpersonateController::take().
 func TakeHandler[U auth.Authenticatable]() web.Handler {
 	return func(r *web.Request) *web.Response {
+		if r.Method != http.MethodPost {
+			return web.Fail(&web.Error{
+				Status:  http.StatusMethodNotAllowed,
+				Message: "Method not allowed.",
+			}).WithHeader("Allow", http.MethodPost).WithHeader("Cache-Control", "no-store")
+		}
 		if !r.HasSession() {
 			return web.Fail(&web.Error{
 				Status:  http.StatusForbidden,
 				Message: "Session is required for impersonation.",
 			}).WithHeader("Cache-Control", "no-store")
 		}
+		if err := requireCurrentCSRFToken(r); err != nil {
+			return web.Fail(err).WithHeader("Cache-Control", "no-store")
+		}
 
 		mgr, reg, err := managerWithRegistry[U](r)
 		if err != nil {
-			return web.Fail(err).WithHeader("Cache-Control", "no-store")
+			return mapTakeError(err)
 		}
 
 		curGuardName := mgr.CurrentAuthGuardName(r.Context())
@@ -58,7 +74,14 @@ func TakeHandler[U auth.Authenticatable]() web.Handler {
 		id := r.PathValue("id")
 		guardName := r.PathValue("guardName")
 		if err := mgr.TakeByID(r.Context(), actor, id, guardName); err != nil {
-			return mapTakeError(err)
+			var evErr *impersonate.EventDispatchError
+			if errors.As(err, &evErr) && evErr.Committed {
+				// Identity switch already committed; report listener error and
+				// still complete the redirect and remember-cookie flush.
+				r.Report(err)
+			} else {
+				return mapTakeError(err)
+			}
 		}
 
 		loc, isBack, err := mgr.TakeRedirectTo(routeLookup(r), r.Host)
@@ -75,24 +98,41 @@ func TakeHandler[U auth.Authenticatable]() web.Handler {
 }
 
 // LeaveHandler returns the HTTP handler for POST /impersonate/leave.
+// In addition to Laravel's web CSRF middleware, LeaveHandler explicitly
+// enforces POST and validates the current session CSRF token (rejecting stale
+// or missing tokens even when Sec-Fetch-Site: same-origin is sent).
 //
 // PHP equivalent: Lab404\Impersonate\Controllers\ImpersonateController::leave().
 func LeaveHandler[U auth.Authenticatable]() web.Handler {
 	return func(r *web.Request) *web.Response {
+		if r.Method != http.MethodPost {
+			return web.Fail(&web.Error{
+				Status:  http.StatusMethodNotAllowed,
+				Message: "Method not allowed.",
+			}).WithHeader("Allow", http.MethodPost).WithHeader("Cache-Control", "no-store")
+		}
 		if !r.HasSession() {
 			return web.Fail(&web.Error{
 				Status:  http.StatusForbidden,
 				Message: "Session is required for impersonation.",
 			}).WithHeader("Cache-Control", "no-store")
 		}
-
-		mgr, err := Manager[U](r)
-		if err != nil {
+		if err := requireCurrentCSRFToken(r); err != nil {
 			return web.Fail(err).WithHeader("Cache-Control", "no-store")
 		}
 
-		if err := mgr.Leave(r.Context()); err != nil {
+		mgr, err := Manager[U](r)
+		if err != nil {
 			return mapLeaveError(err)
+		}
+
+		if err := mgr.Leave(r.Context()); err != nil {
+			var evErr *impersonate.EventDispatchError
+			if errors.As(err, &evErr) && evErr.Committed {
+				r.Report(err)
+			} else {
+				return mapLeaveError(err)
+			}
 		}
 
 		loc, isBack, err := mgr.LeaveRedirectTo(routeLookup(r), r.Host)
@@ -108,6 +148,44 @@ func LeaveHandler[U auth.Authenticatable]() web.Handler {
 	}
 }
 
+// requireCurrentCSRFToken verifies that the request carries the active session
+// CSRF token in _token, X-CSRF-TOKEN, or X-XSRF-TOKEN regardless of
+// Sec-Fetch-Site, ensuring stale tokens from before a Take or Leave transition
+// are always rejected.
+func requireCurrentCSRFToken(r *web.Request) error {
+	if err := r.ParseInput(); err != nil {
+		return err
+	}
+	var body struct {
+		Token string `json:"_token"`
+	}
+	sent := ""
+	if err := r.BindInto(&body); err == nil && body.Token != "" {
+		sent = body.Token
+	}
+	if sent == "" {
+		sent = r.Header.Get("X-CSRF-TOKEN")
+	}
+	if sent == "" {
+		if xsrf := r.Header.Get("X-XSRF-TOKEN"); xsrf != "" {
+			if encrypter, err := crypt.From(r); err == nil && encrypter != nil {
+				if decrypted, ok := cookie.Decrypt(encrypter, "XSRF-TOKEN", xsrf); ok {
+					sent = decrypted
+				} else {
+					sent = xsrf
+				}
+			} else {
+				sent = xsrf
+			}
+		}
+	}
+	expected := r.Session().Token()
+	if sent == "" || expected == "" || subtle.ConstantTimeCompare([]byte(sent), []byte(expected)) != 1 {
+		return middleware.ErrCSRFTokenMismatch
+	}
+	return nil
+}
+
 func mapTakeError(err error) *web.Response {
 	switch {
 	case errors.Is(err, impersonate.ErrUnauthenticated):
@@ -115,7 +193,9 @@ func mapTakeError(err error) *web.Response {
 	case errors.Is(err, impersonate.ErrSelfImpersonation),
 		errors.Is(err, impersonate.ErrAlreadyImpersonating),
 		errors.Is(err, impersonate.ErrCannotImpersonate),
-		errors.Is(err, impersonate.ErrCannotBeImpersonated):
+		errors.Is(err, impersonate.ErrCannotBeImpersonated),
+		errors.Is(err, impersonate.ErrMultipleGuardsAuthenticated),
+		errors.Is(err, impersonate.ErrMissingCredential):
 		return web.Fail(&web.Error{
 			Status:  http.StatusForbidden,
 			Message: "Impersonation is not allowed.",

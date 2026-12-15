@@ -10,6 +10,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
+	"go.laravel.com/crypt"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
@@ -25,6 +26,11 @@ import (
 //		},
 //	}
 //
+// Impersonation requires a revocable server-side session driver (such as
+// database, redis, file, or memory); Package.Register rejects
+// SESSION_DRIVER=cookie at startup because stateless cookie sessions cannot
+// revoke superseded impersonation cookies after Take or Leave.
+//
 // PHP equivalent: Lab404\Impersonate\ImpersonateServiceProvider.
 type Package[U auth.Authenticatable] struct {
 	configure []func(cfg *Config[U])
@@ -36,13 +42,18 @@ func New[U auth.Authenticatable](configure ...func(cfg *Config[U])) *Package[U] 
 	return &Package[U]{configure: slices.Clone(configure)}
 }
 
-// Register validates configuration, installs the application services, appends
-// remember-cookie synchronization middleware to the web group, registers
-// template helpers (impersonating, canImpersonate, canBeImpersonated), and
-// optionally mounts the CSRF-protected POST take/leave routes.
+// Register validates configuration, rejects stateless cookie sessions, installs
+// immutable per-application services and the single-use grant store, appends
+// cookie synchronization middleware to the web stack, registers template
+// helpers (impersonating, canImpersonate, canBeImpersonated), and optionally
+// mounts the CSRF-protected POST take/leave routes.
 func (p *Package[U]) Register(app *laravel.Registrar) error {
 	if p == nil {
 		return errors.New("laravelimpersonate: package is nil; construct it with New")
+	}
+
+	if app.Config() != nil && app.Config().Session.Driver == "cookie" {
+		return fmt.Errorf("laravelimpersonate: %w: SESSION_DRIVER=cookie cannot revoke superseded sessions after Take or Leave; configure a server-side session driver (database, redis, file, or memory)", impersonate.ErrInvalidConfig)
 	}
 
 	env := app.Env()
@@ -55,24 +66,35 @@ func (p *Package[U]) Register(app *laravel.Registrar) error {
 			fn(&cfg)
 		}
 	}
+	cfg = cfg.clone()
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("laravelimpersonate: %w", err)
+	}
+
+	grants := cfg.GrantStore
+	if grants == nil {
+		grants = impersonate.NewMemoryGrantStore()
 	}
 
 	coreCfg := cfg.ToCoreConfig()
 	svc := &Service[U]{
 		config:     cfg,
 		coreConfig: coreCfg,
+		grants:     grants,
 	}
 	state := &State{
 		coreConfig: coreCfg,
+		grants:     grants,
 	}
 
 	app.Services(svc)
 	app.Services(state)
 
-	// Attach per-request cookie sync and context bridge to the web stack.
+	// Attach global Cache-Control: no-store enforcement for impersonation routes
+	// (covering router-level 405/404 responses) and per-request cookie sync +
+	// context bridge to the web stack.
 	app.Middleware(func(m *laravel.Middleware) {
+		m.Global.Append(noStoreImpersonateMiddleware{})
 		m.Web.Append(cookieSyncMiddleware{})
 	})
 
@@ -148,11 +170,12 @@ func (p *Package[U]) Register(app *laravel.Registrar) error {
 type Service[U auth.Authenticatable] struct {
 	config     Config[U]
 	coreConfig impersonate.Config
+	grants     impersonate.GrantStore
 }
 
-// Config returns a copy of the validated adapter configuration.
+// Config returns an isolated copy of the validated adapter configuration.
 func (s *Service[U]) Config() Config[U] {
-	return s.config
+	return s.config.clone()
 }
 
 // CoreConfig returns a copy of the validated core configuration.
@@ -164,6 +187,7 @@ func (s *Service[U]) CoreConfig() impersonate.Config {
 // helpers work without a user type parameter.
 type State struct {
 	coreConfig impersonate.Config
+	grants     impersonate.GrantStore
 }
 
 // CoreConfig returns a copy of the core configuration.
@@ -182,7 +206,8 @@ func StateFrom(ctx context.Context) *State {
 }
 
 // Manager constructs a request-scoped [*impersonate.Manager] bound to r's
-// session, authentication guards, cookies, and Laravel event dispatcher.
+// session, authentication guards, sealed remember-cookie jar, single-use grant
+// store, and Laravel event dispatcher.
 func Manager[U auth.Authenticatable](r *web.Request) (*impersonate.Manager, error) {
 	mgr, _, err := managerWithRegistry[U](r)
 	return mgr, err
@@ -194,22 +219,21 @@ func managerWithRegistry[U auth.Authenticatable](r *web.Request) (*impersonate.M
 	}
 	svc := From[U](r)
 	rs := requestStateFrom(r.Context())
-	if rs == nil {
-		rs = &requestState{req: r}
-	}
 
 	sess := laravelSession{s: r.Session()}
 	guards := newGuardRegistry[U](r, svc)
-	jar := &laravelCookieJar{req: r, state: rs}
 
-	mgr, err := impersonate.NewManager(
-		svc.coreConfig,
-		sess,
-		guards,
+	opts := []impersonate.Option{
 		impersonate.WithPolicy(svc.config.Policy),
-		impersonate.WithCookieJar(jar),
-		impersonate.WithEventDispatcher(laravelEventDispatcher{}),
-	)
+		impersonate.WithCookieJar(&laravelCookieJar{req: r, state: rs}),
+		impersonate.WithGrantStore(svc.grants),
+		impersonate.WithEventDispatcher(laravelEventDispatcher{req: r}),
+	}
+	if encrypter, err := crypt.From(r); err == nil && encrypter != nil {
+		opts = append(opts, impersonate.WithCookieSealer(laravelCookieSealer{encrypter: encrypter}))
+	}
+
+	mgr, err := impersonate.NewManager(svc.coreConfig, sess, guards, opts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -297,15 +321,20 @@ func IsImpersonating(r *web.Request) bool {
 	return ok && id != ""
 }
 
-// HasAnyImpersonationState reports whether any impersonation session key is
-// present in r's session, including incomplete or partial state.
+// HasAnyImpersonationState reports whether any impersonation session key
+// exists in r's session (including present-but-nil markers, credential/target
+// bindings, saved remember cookies, grant tokens, or quarantine markers).
 func HasAnyImpersonationState(r *web.Request) bool {
 	if r == nil || !r.HasSession() {
 		return false
 	}
-	cfg := StateFrom(r).coreConfig
 	s := r.Session()
-	return s.Has(cfg.SessionKey) || s.Has(cfg.SessionGuard) || s.Has(cfg.SessionGuardUsing)
+	for _, key := range StateFrom(r).coreConfig.AllSessionKeys() {
+		if s.Exists(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // ImpersonatorID returns the original impersonator's identifier stored in r's session.
@@ -370,21 +399,23 @@ func CanBeImpersonated[U auth.Authenticatable](r *web.Request, target impersonat
 	return mgr.CanBeImpersonated(r.Context(), target, g)
 }
 
-// Clear removes all impersonation state from r's session, including any saved
-// remember-me cookie and leave-redirect override. Call Clear on custom login
-// flows if you want to discard stale impersonation metadata.
+// Clear removes all impersonation state from r's session, revokes any active
+// server-side grant, and forgets saved remember cookies and leave-redirect
+// overrides. Call Clear on custom login flows if you want to discard stale
+// impersonation metadata.
 func Clear(r *web.Request) {
 	if r == nil || !r.HasSession() {
 		return
 	}
-	cfg := StateFrom(r).coreConfig
-	r.Session().Forget(
-		cfg.SessionKey,
-		cfg.SessionGuard,
-		cfg.SessionGuardUsing,
-		cfg.RememberPrefix,
-		impersonate.LeaveRedirectToSessionKey,
-	)
+	st := StateFrom(r)
+	s := r.Session()
+	if st.grants != nil {
+		if tok, ok := s.Value[string]("_impersonate_grant"); ok && tok != "" {
+			_ = st.grants.Delete(r.Context(), tok)
+		}
+	}
+	keys := append(st.coreConfig.AllSessionKeys(), impersonate.LeaveRedirectToSessionKey)
+	s.Forget(keys...)
 }
 
 // SetLeaveRedirectTo stores a validated one-shot redirect override in the

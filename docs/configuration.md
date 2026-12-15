@@ -16,7 +16,17 @@ Configure session keys, default guards, redirects, custom authorization policies
 | `IMPERSONATE_LEAVE_REDIRECT_TO` | `LeaveRedirectTo` | `/` | Redirect after leaving impersonation: a relative path, named route, or `back`. |
 | `IMPERSONATE_REMEMBER_PREFIX` | `RememberPrefix` | `remember_web` | Remember-me cookie prefix saved during impersonation and restored on leave. |
 
-All session keys and `RememberPrefix` must be non-empty, free of whitespace and control characters, and distinct from one another.
+All session keys and `RememberPrefix` must be non-empty, free of whitespace, dots (`.`), and control characters, distinct from one another, and outside reserved Laravel or internal impersonation prefixes (`_auth`, `_old_input`, `_impersonate`, `laravel-impersonate:`, `errors`, `url`, `password_hash_`).
+
+## Session driver and grant store
+
+`laravelimpersonate` requires a server-side session driver (`database`, `redis`, `file`, or `memory`) so session ID regeneration revokes prior session cookies. Applications configured with `SESSION_DRIVER=cookie` fail startup with `impersonate.ErrInvalidConfig`.
+
+By default, `laravelimpersonate` configures an in-process `impersonate.MemoryGrantStore` so each active impersonation grant is single-use and concurrent `Take`/`Leave` requests are serialized. In multi-instance deployments, provide a shared distributed `impersonate.GrantStore` implementation via `cfg.GrantStore`.
+
+## Passwordless actors
+
+By default, `Take` requires the impersonator to expose a non-empty credential version (via `CredentialVersionProvider`, `PasswordHashProvider`, or `AuthPassword()`) so `Leave` can fail closed if the operator's credentials rotate while impersonating. For SSO or passkey-only operators without a local password hash, either implement `CredentialVersionProvider` (returning a session or account credential generation) or opt in explicitly with `cfg.AllowPasswordlessActors = true`.
 
 ## Redirect destinations
 
@@ -49,7 +59,7 @@ laravelimpersonate.New[User](func(cfg *laravelimpersonate.Config[User]) {
 
 ## Custom user providers and multiple guards
 
-Set `cfg.Users` when your application uses a custom `auth.Users[U]` implementation rather than `auth.ModelUsers[U]{}`.
+Set `cfg.Users` whenever your application registers a custom `auth.Users[U]` implementation in `laravel.Options.Users` rather than using `auth.ModelUsers[U]{}`. Passing the same provider to both `laravel.Options.Users` and `cfg.Users` ensures `Take`, `Leave`, and `FindUserByID` read from the same backing store as `auth.Session[U]`.
 
 To impersonate across named guards (for example an `admin` guard signing into a `web` user), register `GuardFactory` entries in `cfg.AdditionalGuards`. Each guard implements `impersonate.Guard` (`Name`, `Check`, `User`, `FindUserByID`, `QuietLogin`, `QuietLogout`).
 

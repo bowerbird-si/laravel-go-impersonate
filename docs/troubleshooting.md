@@ -24,13 +24,18 @@ Diagnose common HTTP status codes, sentinel errors, session mismatches, and star
 
 ## HTTP 403 Forbidden and logged out on `Leave` (`ErrCredentialChanged`, `ErrUserNotFound`, or `ErrCorruptState`)
 
-- **Cause:** The original impersonator's password hash changed while impersonation was active, the impersonator's account was removed, or session impersonation keys were incomplete.
+- **Cause:** The original impersonator's password hash changed while impersonation was active, the impersonator's account was removed, an independent login regenerated the session ID, the single-use grant was already consumed, or session impersonation keys were incomplete.
 - **Fix:** This is fail-closed behaviour. Sign in again as the operator account.
+
+## `Take` returns `ErrMissingCredential` or `ErrMultipleGuardsAuthenticated`
+
+- **Cause:** `ErrMissingCredential` means the acting user has no password hash or `CredentialVersionProvider` value and `AllowPasswordlessActors` is `false`. `ErrMultipleGuardsAuthenticated` means more than one configured guard is simultaneously authenticated in the same session.
+- **Fix:** Ensure operators expose a credential version (via `AuthPassword()`, `PasswordHashProvider`, or `CredentialVersionProvider`) or opt in explicitly with `cfg.AllowPasswordlessActors = true` for passwordless accounts. Log out extra guards before calling `Take`.
 
 ## Startup fails with `impersonate: invalid configuration`
 
-- **Cause:** Two configured session keys collide, a guard name contains invalid characters, or `IMPERSONATE_TAKE_REDIRECT_TO` / `IMPERSONATE_LEAVE_REDIRECT_TO` points to an external URL or scheme-relative path (`//host`).
-- **Fix:** Use distinct non-empty session keys, valid ASCII guard names, and relative paths starting with `/`, registered route names, or `back`.
+- **Cause:** `SESSION_DRIVER=cookie` is configured (stateless cookie sessions cannot revoke prior cookies on session regeneration), two configured session keys collide or use dots/reserved prefixes, a guard name contains invalid characters, or `IMPERSONATE_TAKE_REDIRECT_TO` / `IMPERSONATE_LEAVE_REDIRECT_TO` points to an external URL or scheme-relative path (`//host`).
+- **Fix:** Use a server-side session driver (`database`, `redis`, `file`, or `memory`), distinct non-empty session keys outside reserved prefixes, valid ASCII guard names, and relative paths starting with `/`, registered route names, or `back`.
 
 ## `ProtectFromImpersonation` returns 403 even when not impersonating
 

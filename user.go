@@ -9,10 +9,20 @@ type User interface {
 	AuthIdentifier() string
 }
 
+// CredentialVersionProvider is an optional interface for accounts (including
+// passwordless or federated accounts) that expose an explicit credential
+// version or generation token bound into the impersonation session.
+// If implemented and returning a non-empty string, it takes precedence over
+// [PasswordHashProvider] for impersonator credential-change verification.
+type CredentialVersionProvider interface {
+	AuthCredentialVersion() string
+}
+
 // PasswordHashProvider is an optional interface implemented by users that
 // expose a password hash or signed password fingerprint. When implemented,
 // [Manager.Take] and [Manager.Leave] update the per-guard password-hash session
-// key so session authentication stays synchronized with the active user.
+// key and bind the impersonator's credential digest so Leave fails closed if
+// the impersonator's password changes while impersonating.
 type PasswordHashProvider interface {
 	AuthPasswordHash() string
 }

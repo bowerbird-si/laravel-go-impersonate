@@ -8,8 +8,9 @@ import (
 // Sentinel errors returned by [Manager] and configuration validation.
 // Callers match them with [errors.Is].
 var (
-	// ErrInvalidConfig reports invalid configuration values (for example empty
-	// or colliding session keys, invalid guard names, or unsafe redirects).
+	// ErrInvalidConfig reports invalid configuration values (for example empty,
+	// reserved, dotted, or colliding session keys, invalid guard names, or
+	// unsafe redirects).
 	ErrInvalidConfig = errors.New("impersonate: invalid configuration")
 
 	// ErrNoSession reports that no session was attached to the manager or request.
@@ -18,6 +19,10 @@ var (
 	// ErrUnauthenticated reports that no authenticated impersonator is active
 	// on the current guard or that the actor does not match the active session user.
 	ErrUnauthenticated = errors.New("impersonate: unauthenticated")
+
+	// ErrMultipleGuardsAuthenticated reports that more than one authentication
+	// guard is simultaneously authenticated, making impersonation ambiguous.
+	ErrMultipleGuardsAuthenticated = errors.New("impersonate: multiple authentication guards are simultaneously active")
 
 	// ErrCannotImpersonate reports that the actor failed CanImpersonate().
 	ErrCannotImpersonate = errors.New("impersonate: actor is not allowed to impersonate")
@@ -56,17 +61,26 @@ var (
 	// ErrInvalidRedirect reports an unsafe or malformed redirect destination.
 	ErrInvalidRedirect = errors.New("impersonate: invalid redirect destination")
 
-	// ErrCorruptState reports incomplete or malformed impersonation state in
-	// the session (fail closed).
+	// ErrCorruptState reports incomplete, tampered, replayed, or mismatched
+	// impersonation state in the session (fail closed).
 	ErrCorruptState = errors.New("impersonate: corrupt impersonation session state")
 
+	// ErrMissingCredential reports that the acting impersonator has no password
+	// hash or credential version and AllowPasswordlessActors is false.
+	ErrMissingCredential = errors.New("impersonate: impersonator credential version is required")
+
 	// ErrCredentialChanged reports that the original impersonator's password
-	// hash changed while impersonation was active, causing Leave to fail closed.
+	// hash or credential version changed while impersonation was active,
+	// causing Leave to fail closed.
 	ErrCredentialChanged = errors.New("impersonate: impersonator credentials changed")
 
 	// ErrSessionRegenerate reports that session regeneration failed during a
 	// Take or Leave transition.
 	ErrSessionRegenerate = errors.New("impersonate: session regeneration failed")
+
+	// ErrNoCookieQueue reports that a remember-me cookie must be isolated on
+	// Take, but no working response cookie queue is attached.
+	ErrNoCookieQueue = errors.New("impersonate: response cookie queue is required to isolate remember-me cookies")
 )
 
 // GuardError wraps [ErrMissingUserProvider] or [ErrInvalidUserProvider] with
@@ -93,4 +107,27 @@ func (e *GuardError) Error() string {
 // Unwrap returns the underlying sentinel error so [errors.Is] matches.
 func (e *GuardError) Unwrap() error {
 	return e.Kind
+}
+
+// EventDispatchError reports that an identity transition (Take or Leave)
+// committed successfully, but dispatching its lifecycle event returned Cause.
+// Callers inspect this type with [errors.As] to avoid treating a committed
+// identity switch as rolled back.
+type EventDispatchError struct {
+	// Event is "TakeImpersonation" or "LeaveImpersonation".
+	Event string
+	// Committed is always true when returned by Manager.Take or Manager.Leave.
+	Committed bool
+	// Cause is the underlying listener error.
+	Cause error
+}
+
+// Error describes the post-commit event dispatch failure.
+func (e *EventDispatchError) Error() string {
+	return fmt.Sprintf("impersonate: %s committed, but event dispatch failed: %v", e.Event, e.Cause)
+}
+
+// Unwrap returns the underlying listener error.
+func (e *EventDispatchError) Unwrap() error {
+	return e.Cause
 }

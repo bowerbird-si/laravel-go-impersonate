@@ -707,6 +707,338 @@ func TestMultiGuardHTTPFlowAndAutoRoutes(t *testing.T) {
 	}
 }
 
+func TestSecurityGateRegressionsHTTP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects SESSION_DRIVER=cookie at startup", func(t *testing.T) {
+		_, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"SESSION_DRIVER": "cookie",
+			}),
+			Packages: []laravel.Package{laravelimpersonate.New[testUser]()},
+		})
+		if !errors.Is(err, impersonate.ErrInvalidConfig) {
+			t.Fatalf("cookie session driver err = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	t.Run("rejects stale CSRF token even with Sec-Fetch-Site same-origin and sets no-store", func(t *testing.T) {
+		users := newTestUserStore()
+		app, _, _ := newTestApp(t, users, nil)
+		b := newBrowser(app)
+
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil)
+		staleTok := b.csrfToken(t)
+
+		// Missing token with Sec-Fetch-Site: same-origin must STILL be rejected!
+		rMissing := b.do(http.MethodPost, "/impersonate/take/2", nil, map[string]string{"Sec-Fetch-Site": "same-origin"})
+		if rMissing.Code != http.StatusForbidden || rMissing.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("missing token with same-origin = %d Cache-Control=%q, want 403 no-store", rMissing.Code, rMissing.Header().Get("Cache-Control"))
+		}
+
+		// Valid take rotates CSRF token.
+		if r := b.do(http.MethodPost, "/impersonate/take/2", url.Values{"_token": {staleTok}}, nil); r.Code != http.StatusFound {
+			t.Fatalf("take = %d", r.Code)
+		}
+
+		// Stale token from before Take with Sec-Fetch-Site: same-origin must be rejected on Leave!
+		rStale := b.do(http.MethodPost, "/impersonate/leave", url.Values{"_token": {staleTok}}, map[string]string{"Sec-Fetch-Site": "same-origin"})
+		if rStale.Code != http.StatusForbidden || rStale.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("stale token with same-origin = %d Cache-Control=%q, want 403 no-store", rStale.Code, rStale.Header().Get("Cache-Control"))
+		}
+	})
+
+	t.Run("independent auth.Login during impersonation invalidates Leave even for same user ID", func(t *testing.T) {
+		users := newTestUserStore()
+		app, _, _ := newTestApp(t, users, nil)
+		b := newBrowser(app)
+
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil)
+		tok = b.csrfToken(t)
+		if r := b.do(http.MethodPost, "/impersonate/take/2", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+			t.Fatalf("take = %d", r.Code)
+		}
+
+		// Independent login as the SAME user ID (2) regenerates session ID.
+		tok = b.csrfToken(t)
+		if r := b.do(http.MethodPost, "/test-login/2", url.Values{"_token": {tok}}, nil); r.Code != http.StatusOK {
+			t.Fatalf("relogin = %d", r.Code)
+		}
+		tok = b.csrfToken(t)
+		if r := b.do(http.MethodPost, "/impersonate/leave", url.Values{"_token": {tok}}, nil); r.Code != http.StatusForbidden {
+			t.Fatalf("leave after independent login = %d, want 403", r.Code)
+		}
+	})
+
+	t.Run("web-to-custom cross-guard clears framework auth.User immediately and remember cookie is sealed in session", func(t *testing.T) {
+		users := newTestUserStore()
+		adminUsers := map[string]testUser{
+			"adm-2": {ID: "adm-2", Name: "CustomTarget", Password: "hash-ct-2", Admin: false, Impersonable: true},
+		}
+		var webUserInTakeListener string
+		var sealedSessionValue string
+		var configCloneSafe bool
+
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"APP_URL":        "https://app.example.test",
+				"SESSION_DRIVER": "memory",
+			}),
+			Users: []laravel.UserProvider{laravel.Users[testUser](users)},
+			Packages: []laravel.Package{
+				laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) {
+					cfg.Users = users
+					cfg.RememberPrefix = "custom_remember"
+					cfg.RegisterRoutes = true
+					cfg.AdditionalGuards = []laravelimpersonate.GuardFactory{
+						{
+							Name: "admin",
+							Build: func(r *web.Request) impersonate.Guard {
+								return &sessionCustomGuard{name: "admin", session: r.Session(), users: adminUsers}
+							},
+						},
+					}
+				}),
+			},
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[testUser]{})
+			},
+			Listeners: []laravel.Listener{
+				laravel.Listen(func(ctx context.Context, _ laravelimpersonate.TakeImpersonation) error {
+					if u := auth.User[testUser](ctx); u != nil {
+						webUserInTakeListener = u.ID
+					} else {
+						webUserInTakeListener = "nil"
+					}
+					return nil
+				}),
+			},
+			Routes: laravel.Routes{
+				Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+					route.Post("/test-login/{id}", func(r *web.Request) *web.Response {
+						u, _ := users.Find(r.Context(), r.PathValue("id"))
+						if err := auth.Login(r, u, true); err != nil {
+							return web.Fail(err)
+						}
+						return web.Text("ok")
+					})
+					route.Get("/inspect", func(r *web.Request) *web.Response {
+						raw := r.Session().Get("custom_remember")
+						sealedSessionValue = fmt.Sprintf("%v", raw)
+						// Verify Config() returns cloned slices.
+						c1 := laravelimpersonate.From[testUser](r).Config()
+						c1.AdditionalGuards[0].Name = "mutated"
+						c2 := laravelimpersonate.From[testUser](r).Config()
+						configCloneSafe = c2.AdditionalGuards[0].Name == "admin"
+						return web.Text(fmt.Sprintf("web=%s", auth.ID(r)))
+					})
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+
+		b := newBrowser(app)
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil)
+		if _, ok := b.cookies["remember_web"]; !ok {
+			t.Fatal("expected remember_web cookie")
+		}
+
+		tok = b.csrfToken(t)
+		if r := b.do(http.MethodPost, "/impersonate/take/adm-2/admin", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+			t.Fatalf("web->admin take = %d: %s", r.Code, r.Body.String())
+		}
+		// Even with custom RememberPrefix, built-in remember_web must be forgotten!
+		if _, stillHas := b.cookies["remember_web"]; stillHas {
+			t.Fatal("expected remember_web forgotten even when RememberPrefix is customized")
+		}
+		if webUserInTakeListener != "nil" {
+			t.Fatalf("auth.User in TakeImpersonation listener after web->admin switch = %q, want nil", webUserInTakeListener)
+		}
+		b.do(http.MethodGet, "/inspect", nil, nil)
+		if strings.Contains(sealedSessionValue, "admin-remember-token") || strings.Contains(sealedSessionValue, "fingerprint") {
+			t.Fatalf("remember cookie was stored unsealed in session: %s", sealedSessionValue)
+		}
+		if !configCloneSafe {
+			t.Fatal("Service.Config() did not clone AdditionalGuards slice")
+		}
+	})
+
+	t.Run("listener error during HTTP Take still commits redirect and flushes cookies", func(t *testing.T) {
+		users := newTestUserStore()
+		app, err := laravel.New(laravel.Options{
+			Env: config.NewEnv(map[string]string{
+				"APP_ENV":        "testing",
+				"APP_KEY":        testAppKey(),
+				"APP_URL":        "https://app.example.test",
+				"SESSION_DRIVER": "memory",
+			}),
+			Users:    []laravel.UserProvider{laravel.Users[testUser](users)},
+			Packages: []laravel.Package{laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) { cfg.Users = users; cfg.RegisterRoutes = true })},
+			Middleware: func(m *laravel.Middleware, _ *config.Config) {
+				m.Web.Append(auth.Session[testUser]{})
+			},
+			Listeners: []laravel.Listener{
+				laravel.Listen(func(context.Context, laravelimpersonate.TakeImpersonation) error {
+					return errors.New("audit log unavailable")
+				}),
+			},
+			Routes: laravel.Routes{
+				Web: func(route *routing.Router, _ *config.Config) {
+					route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+					route.Post("/test-login/{id}", func(r *web.Request) *web.Response {
+						u, _ := users.Find(r.Context(), r.PathValue("id"))
+						_ = auth.Login(r, u, true)
+						return web.Text("ok")
+					})
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New: %v", err)
+		}
+		b := newBrowser(app)
+		tok := b.csrfToken(t)
+		b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil)
+		tok = b.csrfToken(t)
+		r := b.do(http.MethodPost, "/impersonate/take/2", url.Values{"_token": {tok}}, nil)
+		if r.Code != http.StatusFound {
+			t.Fatalf("committed take with listener error = %d, want 302", r.Code)
+		}
+		if _, stillHas := b.cookies["remember_web"]; stillHas {
+			t.Fatal("remember_web cookie must still be flushed when listener fails")
+		}
+	})
+}
+
+func TestWebGuardQuietLoginAndLogout(t *testing.T) {
+	t.Parallel()
+
+	users := newTestUserStore()
+	adminUsers := map[string]testUser{
+		"adm-2": {ID: "adm-2", Name: "CustomTarget", Password: "hash-ct-2", Admin: false, Impersonable: true},
+	}
+
+	var beforeFP, sameGuardFP, afterLogoutFP, restoredFP string
+	var sameGuardUID, afterLogoutUID, restoredUID string
+	var afterLogoutUserIsNil bool
+
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV":        "testing",
+			"APP_KEY":        testAppKey(),
+			"APP_URL":        "https://app.example.test",
+			"SESSION_DRIVER": "memory",
+		}),
+		Users: []laravel.UserProvider{laravel.Users[testUser](users)},
+		Packages: []laravel.Package{
+			laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) {
+				cfg.Users = users
+				cfg.RegisterRoutes = true
+				cfg.AdditionalGuards = []laravelimpersonate.GuardFactory{
+					{
+						Name: "admin",
+						Build: func(r *web.Request) impersonate.Guard {
+							return &sessionCustomGuard{name: "admin", session: r.Session(), users: adminUsers}
+						},
+					},
+				}
+			}),
+		},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			m.Web.Append(auth.Session[testUser]{})
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/csrf", func(r *web.Request) *web.Response { return web.Text(r.Session().Token()) })
+				route.Post("/test-login/{id}", func(r *web.Request) *web.Response {
+					u, _ := users.Find(r.Context(), r.PathValue("id"))
+					if err := auth.Login(r, u, false); err != nil {
+						return web.Fail(err)
+					}
+					beforeFP, _ = r.Session().Get("_auth.web.fingerprint").(string)
+					return web.Text("ok")
+				})
+				route.Get("/snap", func(r *web.Request) *web.Response {
+					uid, _ := r.Session().Get(session.UserIDKey).(string)
+					fp, _ := r.Session().Get("_auth.web.fingerprint").(string)
+					return web.Text(uid + "|" + fp)
+				})
+				route.Post("/take-custom", func(r *web.Request) *web.Response {
+					if err := laravelimpersonate.TakeByID[testUser](r, "adm-2", "admin"); err != nil {
+						return web.Fail(err)
+					}
+					afterLogoutUserIsNil = auth.User[testUser](r) == nil
+					afterLogoutUID, _ = r.Session().Get(session.UserIDKey).(string)
+					afterLogoutFP, _ = r.Session().Get("_auth.web.fingerprint").(string)
+					return web.Text("ok")
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+
+	b := newBrowser(app)
+	tok := b.csrfToken(t)
+	if r := b.do(http.MethodPost, "/test-login/1", url.Values{"_token": {tok}}, nil); r.Code != http.StatusOK {
+		t.Fatalf("login = %d", r.Code)
+	}
+	if beforeFP == "" {
+		t.Fatal("expected _auth.web.fingerprint set on initial login")
+	}
+
+	// Same-guard Take exercises webGuard.QuietLogin: swaps UserIDKey and fingerprint without mutating remember_token.
+	tok = b.csrfToken(t)
+	if r := b.do(http.MethodPost, "/impersonate/take/2", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+		t.Fatalf("same-guard take = %d", r.Code)
+	}
+	snap := strings.SplitN(b.do(http.MethodGet, "/snap", nil, nil).Body.String(), "|", 2)
+	sameGuardUID, sameGuardFP = snap[0], snap[1]
+	if sameGuardUID != "2" || sameGuardFP == "" || sameGuardFP == beforeFP {
+		t.Fatalf("after QuietLogin: uid=%q fp=%q (beforeFP=%q)", sameGuardUID, sameGuardFP, beforeFP)
+	}
+
+	// Leave restores user 1 on web guard.
+	tok = b.csrfToken(t)
+	if r := b.do(http.MethodPost, "/impersonate/leave", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+		t.Fatalf("same-guard leave = %d", r.Code)
+	}
+
+	// Cross-guard Take (web -> admin) exercises webGuard.QuietLogout: clears UserIDKey, fingerprint, and request auth.User.
+	tok = b.csrfToken(t)
+	if r := b.do(http.MethodPost, "/take-custom", url.Values{"_token": {tok}}, nil); r.Code != http.StatusOK {
+		t.Fatalf("cross-guard take = %d: %s", r.Code, r.Body.String())
+	}
+	if !afterLogoutUserIsNil || afterLogoutUID != "" || afterLogoutFP != "" {
+		t.Fatalf("after QuietLogout: userNil=%v uid=%q fp=%q", afterLogoutUserIsNil, afterLogoutUID, afterLogoutFP)
+	}
+
+	// Leave restores web guard user 1 and its fingerprint.
+	tok = b.csrfToken(t)
+	if r := b.do(http.MethodPost, "/impersonate/leave", url.Values{"_token": {tok}}, nil); r.Code != http.StatusFound {
+		t.Fatalf("cross-guard leave = %d", r.Code)
+	}
+	snap = strings.SplitN(b.do(http.MethodGet, "/snap", nil, nil).Body.String(), "|", 2)
+	restoredUID, restoredFP = snap[0], snap[1]
+	if restoredUID != "1" || restoredFP != beforeFP {
+		t.Fatalf("after Leave restore: uid=%q fp=%q want 1 / %q", restoredUID, restoredFP, beforeFP)
+	}
+	if users.rememberWrites != 0 {
+		t.Fatalf("remember_token updated %d times during quiet login/logout, want 0", users.rememberWrites)
+	}
+}
+
 // Compile-time check that fstest.MapFS satisfies fs.FS.
 var _ fs.FS = fstest.MapFS{}
 var _ *session.Session = nil

@@ -12,7 +12,13 @@ import (
 // framework-free core manager.
 func Example() {
 	ctx := context.Background()
-	admin := &impersonatetest.User{ID: "1", Name: "Admin", AllowTake: true, AllowTarget: false}
+	admin := &impersonatetest.User{
+		ID:           "1",
+		Name:         "Admin",
+		PasswordHash: "$2y$10$synthetic-admin-hash",
+		AllowTake:    true,
+		AllowTarget:  false,
+	}
 	member := &impersonatetest.User{ID: "2", Name: "Member", AllowTake: false, AllowTarget: true}
 
 	webGuard := impersonatetest.NewGuard("web", admin, member)

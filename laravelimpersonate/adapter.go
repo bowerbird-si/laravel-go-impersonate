@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/cookie"
+	"go.laravel.com/crypt"
 	"go.laravel.com/event"
 	"go.laravel.com/session"
 	"go.laravel.com/web"
@@ -20,6 +22,10 @@ import (
 // signed password fingerprint so QuietLogout clears both user ID and
 // fingerprint cleanly without rotating remember tokens or invalidating the session.
 const authFingerprintKey = "_auth.web.fingerprint"
+
+// rememberSealPrefix domain-separates sealed remember-cookie payloads stored in
+// session storage so ciphertexts from other features cannot be substituted.
+const rememberSealPrefix = "impersonate.remember.v1|"
 
 type requestStateKey struct{}
 
@@ -44,7 +50,6 @@ func (s *requestState) addCookie(c *http.Cookie) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Replace any earlier cookie with the same name.
 	for i, existing := range s.cookies {
 		if existing.Name == c.Name {
 			s.cookies[i] = c
@@ -65,9 +70,32 @@ func (s *requestState) drainCookies() []*http.Cookie {
 	return out
 }
 
-// laravelSession adapts go.laravel.com/session.Session to impersonate.Session.
+// WithCookieSync attaches a response-cookie queue to r for custom routes that
+// run outside the Laravel web middleware group and flush cookies with
+// [ApplyCookies]. Routes under the web middleware group receive this queue
+// automatically from Package.Register.
+func WithCookieSync(r *web.Request) *web.Request {
+	if r == nil {
+		return nil
+	}
+	if requestStateFrom(r.Context()) != nil {
+		return r
+	}
+	state := &requestState{req: r}
+	req := r.WithContext(withRequestState(r.Context(), state))
+	state.req = req
+	return req
+}
+
+// laravelSession adapts go.laravel.com/session.Session to impersonate.Session,
+// impersonate.SessionExister, impersonate.SessionIDProvider, and
+// impersonate.SessionInvalidator.
 type laravelSession struct {
 	s *session.Session
+}
+
+func (l laravelSession) ID() string {
+	return l.s.ID()
 }
 
 func (l laravelSession) Get(key string) (any, bool) {
@@ -89,9 +117,43 @@ func (l laravelSession) Has(key string) bool {
 	return l.s.Has(key)
 }
 
+func (l laravelSession) Exists(key string) bool {
+	return l.s.Exists(key)
+}
+
 func (l laravelSession) Regenerate() error {
 	l.s.Regenerate()
 	return nil
+}
+
+func (l laravelSession) Invalidate() error {
+	l.s.Invalidate()
+	return nil
+}
+
+// laravelCookieSealer encrypts saved remember-me cookie values at rest using
+// the Laravel application's APP_KEY encrypter so server-side session stores
+// with SESSION_ENCRYPT=false never persist plaintext remember credentials.
+type laravelCookieSealer struct {
+	encrypter *crypt.Encrypter
+}
+
+func (s laravelCookieSealer) Seal(plaintext string) (string, error) {
+	if s.encrypter == nil {
+		return "", errors.New("laravelimpersonate: application encrypter is unavailable")
+	}
+	return s.encrypter.EncryptString(rememberSealPrefix + plaintext), nil
+}
+
+func (s laravelCookieSealer) Open(ciphertext string) (string, bool) {
+	if s.encrypter == nil {
+		return "", false
+	}
+	plain, err := s.encrypter.DecryptString(ciphertext)
+	if err != nil {
+		return "", false
+	}
+	return strings.CutPrefix(plain, rememberSealPrefix)
 }
 
 // laravelCookieJar adapts web.Request incoming cookies and outgoing response
@@ -120,9 +182,14 @@ func (j *laravelCookieJar) ForgetCookie(name string) {
 	j.state.addCookie(cookie.Forget(name))
 }
 
+func (j *laravelCookieJar) HasCookieQueue() bool {
+	return j.state != nil
+}
+
 // webGuard adapts go.laravel.com/auth's session guard for user type U.
 type webGuard[U auth.Authenticatable] struct {
 	req          *web.Request
+	origHTTPReq  *http.Request
 	users        auth.Users[U]
 	mu           sync.Mutex
 	loggedOut    bool
@@ -187,6 +254,14 @@ func (g *webGuard[U]) QuietLogin(_ context.Context, user impersonate.User) error
 	if !ok || ptr == nil {
 		return fmt.Errorf("laravelimpersonate: incompatible user type %T for web guard", user)
 	}
+	// Restore the original session-backed HTTP request context before calling
+	// auth.Login if QuietLogout previously cleared the in-request auth guard.
+	g.mu.Lock()
+	if g.origHTTPReq != nil {
+		g.req.Request = g.origHTTPReq
+	}
+	g.mu.Unlock()
+
 	// auth.Login updates session.UserIDKey and the signed _auth.web.fingerprint,
 	// regenerates the session, and updates the in-request auth guard without
 	// rotating remember_token.
@@ -208,7 +283,16 @@ func (g *webGuard[U]) QuietLogout(_ context.Context) error {
 	// Clear auth session keys without rotating remember_token or invalidating
 	// the session (which would drop impersonation state).
 	g.req.Session().Forget(session.UserIDKey, authFingerprintKey)
+
+	// Clear Laravel's in-request auth guard identity immediately so downstream
+	// handlers and event listeners in the same request (for example after a
+	// cross-guard switch from "web" to "admin") see a guest on "web" instead of
+	// the previous administrator.
 	g.mu.Lock()
+	if g.origHTTPReq == nil {
+		g.origHTTPReq = g.req.Request
+	}
+	g.req.Request = g.origHTTPReq.WithContext(auth.WithUser[U](g.origHTTPReq.Context(), (*U)(nil)))
 	g.loggedOut = true
 	g.overrideUser = nil
 	g.mu.Unlock()
@@ -278,11 +362,17 @@ func (r *laravelGuardRegistry[U]) Guard(name string) (impersonate.Guard, error) 
 	return g, nil
 }
 
-// laravelEventDispatcher forwards core TakeEvent/LeaveEvent to go.laravel.com/event.
-type laravelEventDispatcher struct{}
+// laravelEventDispatcher forwards core TakeEvent/LeaveEvent to go.laravel.com/event
+// using the request's latest context so listeners observe the post-switch auth user.
+type laravelEventDispatcher struct {
+	req *web.Request
+}
 
-func (laravelEventDispatcher) DispatchTake(ctx context.Context, ev impersonate.TakeEvent) error {
-	return dispatchEvent(ctx, TakeImpersonation{
+func (d laravelEventDispatcher) DispatchTake(ctx context.Context, ev impersonate.TakeEvent) error {
+	if d.req != nil {
+		ctx = d.req.Context()
+	}
+	return event.Dispatch(ctx, TakeImpersonation{
 		Impersonator:      ev.Impersonator,
 		Impersonated:      ev.Impersonated,
 		ImpersonatorGuard: ev.ImpersonatorGuard,
@@ -290,25 +380,23 @@ func (laravelEventDispatcher) DispatchTake(ctx context.Context, ev impersonate.T
 	})
 }
 
-func (laravelEventDispatcher) DispatchLeave(ctx context.Context, ev impersonate.LeaveEvent) error {
-	return dispatchEvent(ctx, LeaveImpersonation{
+func (d laravelEventDispatcher) DispatchLeave(ctx context.Context, ev impersonate.LeaveEvent) error {
+	if d.req != nil {
+		ctx = d.req.Context()
+	}
+	return event.Dispatch(ctx, LeaveImpersonation{
 		Impersonator:      ev.Impersonator,
 		Impersonated:      ev.Impersonated,
 		ImpersonatorGuard: ev.ImpersonatorGuard,
 		ImpersonatedGuard: ev.ImpersonatedGuard,
 	})
-}
-
-func dispatchEvent(ctx context.Context, ev any) error {
-	// event.Dispatch panics only if ctx lacks a Laravel application scope.
-	// Guard with a safe helper when called inside real Laravel requests.
-	return event.Dispatch(ctx, ev)
 }
 
 // ApplyCookies attaches any remember-me cookie updates queued by Take or Leave
 // during r onto res. When [Package] is registered, its web middleware flushes
-// cookies automatically, so calling ApplyCookies is only needed on routes
-// outside the web middleware group.
+// cookies automatically. For routes outside the web middleware group, wrap r
+// with [WithCookieSync] before calling Take/Leave and pass the response to
+// ApplyCookies.
 func ApplyCookies(r *web.Request, res *web.Response) *web.Response {
 	if r == nil || res == nil {
 		return res

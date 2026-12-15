@@ -154,8 +154,9 @@ tests = [
 [[ability]]
 id = "manager.get_impersonator_guard_using_name"
 upstream = "ImpersonateManager::getImpersonatorGuardUsingName()"
-status = "covered"
+status = "diverged"
 core = true
+reason = "When guardName is omitted on Take, Go normalizes the stored guard-using session key to DefaultImpersonatorGuard (\"web\") instead of storing null, so Leave always binds to an explicit target guard."
 tests = [
   "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
   "impersonate_test.go::TestCrossGuardTakeAndLeave",
@@ -195,6 +196,7 @@ tests = [
   "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
   "conformance_core_test.go::TestLeaveFailsClosedWhenImpersonatorPasswordChanged",
   "impersonate_test.go::TestLeaveFailsClosedOnCorruptStateOrDeletedImpersonator",
+  "impersonate_test.go::TestSecurityGateRegressionsCore",
   "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
 ]
 
@@ -260,10 +262,11 @@ id = "manager.take.policy_enforcement"
 upstream = "ImpersonateManager::take() policy hooks, self/nested refusal, actor check, and credential binding"
 status = "diverged"
 core = true
-reason = "Manager.Take enforces CanImpersonate(), CanBeImpersonated() (failing closed when unimplemented), active actor identity matching, self-impersonation refusal, nested-impersonation refusal, session regeneration, redirect validation, and impersonator credential-change verification on every call so programmatic callers cannot bypass security checks."
+reason = "Manager.Take loads authoritative actor and target principals from the guard and provider, enforces CanImpersonate(), CanBeImpersonated() (failing closed when unimplemented), single-guard authentication, self/nested refusal, session regeneration, server-side single-use grant binding, and mandatory impersonator credential-change verification (unless AllowPasswordlessActors is enabled)."
 tests = [
   "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
   "impersonate_test.go::TestSecuritySelfNestedAndUnauthenticatedTakeRejected",
+  "impersonate_test.go::TestSecurityGateRegressionsCore",
   "conformance_core_test.go::TestLeaveFailsClosedWhenImpersonatorPasswordChanged",
 ]
 
@@ -279,6 +282,7 @@ core = true
 tests = [
   "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
   "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "laravelimpersonate/impersonate_test.go::TestWebGuardQuietLoginAndLogout",
   "testdata/conformance/manager-flows.json#quiet-login-and-quiet-logout",
 ]
 
@@ -290,6 +294,7 @@ core = true
 tests = [
   "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
   "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "laravelimpersonate/impersonate_test.go::TestWebGuardQuietLoginAndLogout",
   "testdata/conformance/manager-flows.json#quiet-login-and-quiet-logout",
 ]
 
@@ -300,8 +305,9 @@ tests = [
 [[ability]]
 id = "model.can_impersonate"
 upstream = "Impersonate::canImpersonate(): bool"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Go fails closed when a user type does not implement ImpersonatorPolicy (and no Policy.CanImpersonate hook is configured), whereas PHP's Impersonate trait defaults canImpersonate() to true."
 tests = [
   "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
   "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
@@ -311,8 +317,9 @@ tests = [
 [[ability]]
 id = "model.can_be_impersonated"
 upstream = "Impersonate::canBeImpersonated(): bool"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Go fails closed when a user type does not implement ImpersonatablePolicy (and no Policy.CanBeImpersonated hook is configured), whereas PHP's Impersonate trait defaults canBeImpersonated() to true."
 tests = [
   "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
   "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
@@ -438,10 +445,11 @@ id = "routes.http_method"
 upstream = "GET /impersonate/take/{id}/{guardName?} and GET /impersonate/leave"
 status = "diverged"
 core = true
-reason = "Built-in impersonation routes register POST endpoints protected by Laravel for Go's ValidateCSRFToken middleware rather than GET endpoints, preventing cross-site requests and link prefetches from triggering identity switches."
+reason = "Built-in impersonation routes register POST endpoints protected by explicit session CSRF token verification (in addition to Laravel for Go's ValidateCSRFToken middleware) and emit Cache-Control: no-store, preventing cross-site requests, link prefetches, and stale tokens from triggering identity switches."
 tests = [
   "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
   "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "laravelimpersonate/impersonate_test.go::TestSecurityGateRegressionsHTTP",
   "testdata/conformance/controller-and-middleware.json#routes-and-middleware-registered",
 ]
 

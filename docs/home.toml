@@ -72,8 +72,8 @@ title = "Use the stdlib-only core manager"
 text = "Exercise take and leave directly in any Go service or test using impersonate and impersonatetest."
 lang = "go"
 code = '''
-admin := &impersonatetest.User{ID: "1", Name: "Admin", AllowTake: true}
-member := &impersonatetest.User{ID: "2", Name: "Member", AllowTarget: true}
+admin := &impersonatetest.User{ID: "1", Name: "Admin", PasswordHash: "hash-admin-1", AllowTake: true}
+member := &impersonatetest.User{ID: "2", Name: "Member", PasswordHash: "hash-member-2", AllowTarget: true}
 guard := impersonatetest.NewGuard("web", admin, member)
 guard.Login(admin)
 

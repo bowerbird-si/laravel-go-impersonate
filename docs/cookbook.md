@@ -83,8 +83,8 @@ route.Post("/admin/users/{id}/impersonate", func(r *web.Request) *web.Response {
 
 ```go
 ctx := context.Background()
-admin := &impersonatetest.User{ID: "1", Name: "Admin", AllowTake: true, AllowTarget: false}
-member := &impersonatetest.User{ID: "2", Name: "Member", AllowTake: false, AllowTarget: true}
+admin := &impersonatetest.User{ID: "1", Name: "Admin", PasswordHash: "hash-admin-1", AllowTake: true, AllowTarget: false}
+member := &impersonatetest.User{ID: "2", Name: "Member", PasswordHash: "hash-member-2", AllowTake: false, AllowTarget: true}
 
 webGuard := impersonatetest.NewGuard("web", admin, member)
 webGuard.Login(admin)

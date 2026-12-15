@@ -2,6 +2,7 @@ package laravelimpersonate
 
 import (
 	"fmt"
+	"slices"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
@@ -51,9 +52,14 @@ type Config[U auth.Authenticatable] struct {
 	LeaveRedirectTo string
 
 	// RememberPrefix is the remember-me cookie name prefix saved during
-	// impersonation and restored on leave.
+	// impersonation and restored on leave. The built-in "remember_web" cookie
+	// is always isolated in addition to any custom prefix.
 	// Environment variable: IMPERSONATE_REMEMBER_PREFIX (default "remember_web").
 	RememberPrefix string
+
+	// AllowPasswordlessActors permits actors without an AuthPassword() or
+	// CredentialVersionProvider to impersonate. Defaults to false (fail closed).
+	AllowPasswordlessActors bool
 
 	// Policy optionally overrides the user model's ImpersonatorPolicy /
 	// ImpersonatablePolicy interfaces. When unset, users must implement those
@@ -61,8 +67,17 @@ type Config[U auth.Authenticatable] struct {
 	Policy impersonate.Policy
 
 	// Users optionally provides the auth.Users[U] repository for the default
-	// "web" guard. When nil, auth.ModelUsers[U]{} is used.
+	// "web" guard. When your application registers a custom provider in
+	// laravel.Options.Users, pass the same provider here so impersonation
+	// resolves accounts through the same filter and table as authentication.
+	// When nil, auth.ModelUsers[U]{} is used.
 	Users auth.Users[U]
+
+	// GrantStore persists single-use server-side impersonation grants to
+	// serialize concurrent Take/Leave transitions and prevent replay.
+	// When nil, Package creates an in-process [impersonate.MemoryGrantStore];
+	// multi-instance deployments should supply a shared store (Redis/database).
+	GrantStore impersonate.GrantStore
 
 	// AdditionalGuards registers extra named guards (in priority order after
 	// "web") for multi-guard impersonation.
@@ -111,19 +126,33 @@ func ConfigFromEnv[U auth.Authenticatable](env *config.Env) Config[U] {
 	return cfg
 }
 
+func (c Config[U]) clone() Config[U] {
+	c.AdditionalGuards = slices.Clone(c.AdditionalGuards)
+	c.InvalidGuards = slices.Clone(c.InvalidGuards)
+	return c
+}
+
 // ToCoreConfig converts cfg to a framework-free [impersonate.Config].
 // For the built-in "web" guard, PasswordHashKeyFunc returns "" because
 // go.laravel.com/auth manages the signed "_auth.web.fingerprint" key directly.
+// The built-in "remember_web" cookie is always isolated in addition to any
+// custom RememberPrefix.
 func (c Config[U]) ToCoreConfig() impersonate.Config {
+	var extraRemember []string
+	if c.RememberPrefix != "" && c.RememberPrefix != impersonate.DefaultRememberPrefix {
+		extraRemember = []string{impersonate.DefaultRememberPrefix}
+	}
 	return impersonate.Config{
-		SessionKey:               c.SessionKey,
-		SessionGuard:             c.SessionGuard,
-		SessionGuardUsing:        c.SessionGuardUsing,
-		DefaultImpersonatorGuard: c.DefaultImpersonatorGuard,
-		TakeRedirectTo:           c.TakeRedirectTo,
-		LeaveRedirectTo:          c.LeaveRedirectTo,
-		RememberPrefix:           c.RememberPrefix,
-		PasswordHashPrefix:       impersonate.DefaultPasswordHashSessionPrefix,
+		SessionKey:                 c.SessionKey,
+		SessionGuard:               c.SessionGuard,
+		SessionGuardUsing:          c.SessionGuardUsing,
+		DefaultImpersonatorGuard:   c.DefaultImpersonatorGuard,
+		TakeRedirectTo:             c.TakeRedirectTo,
+		LeaveRedirectTo:            c.LeaveRedirectTo,
+		RememberPrefix:             c.RememberPrefix,
+		AdditionalRememberPrefixes: extraRemember,
+		AllowPasswordlessActors:    c.AllowPasswordlessActors,
+		PasswordHashPrefix:         impersonate.DefaultPasswordHashSessionPrefix,
 		PasswordHashKeyFunc: func(guard string) string {
 			if guard == impersonate.DefaultImpersonatorGuard {
 				return ""

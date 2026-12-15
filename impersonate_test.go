@@ -391,11 +391,11 @@ func TestRememberCookieSavedForgottenAndRestored(t *testing.T) {
 	if !ok {
 		t.Fatal("expected remember cookie saved in session")
 	}
-	saved, ok := raw.(impersonate.RememberCookie)
-	if !ok || saved.Name != "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d" || saved.Value != "encrypted-admin-cookie" {
+	saved, ok := raw.([]impersonate.RememberCookie)
+	if !ok || len(saved) != 1 || saved[0].Name != "remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d" || saved[0].Value != "encrypted-admin-cookie" {
 		t.Fatalf("unexpected saved cookie: %#v", raw)
 	}
-	if len(jar.Forgotten) != 1 || jar.Forgotten[0] != saved.Name {
+	if len(jar.Forgotten) != 1 || jar.Forgotten[0] != saved[0].Name {
 		t.Fatalf("expected remember cookie forgotten during impersonation, got %v", jar.Forgotten)
 	}
 
@@ -405,7 +405,7 @@ func TestRememberCookieSavedForgottenAndRestored(t *testing.T) {
 	if sess.Has(impersonate.DefaultRememberPrefix) {
 		t.Fatal("expected remember cookie entry cleared from session on Leave")
 	}
-	if jar.Queued[saved.Name] != "encrypted-admin-cookie" {
+	if jar.Queued[saved[0].Name] != "encrypted-admin-cookie" {
 		t.Fatalf("expected remember cookie restored on response, got %+v", jar.Queued)
 	}
 }
@@ -480,7 +480,22 @@ func TestFindUserByIDAndProviderErrors(t *testing.T) {
 	if !errors.Is(err, impersonate.ErrInvalidUserProvider) || !strings.Contains(err.Error(), "Invalid user provider for guard broken") {
 		t.Fatalf("invalid provider err = %v", err)
 	}
+
+	// Verify nil-guard fallback when a custom GuardRegistry returns (nil, nil).
+	nilReg := nilGuardRegistry{}
+	mgrNil, err := impersonate.NewManager(impersonate.DefaultConfig(), impersonatetest.NewSession(), nilReg)
+	if err != nil {
+		t.Fatalf("NewManager(nilReg): %v", err)
+	}
+	if _, err := mgrNil.FindUserByID(ctx, admin.ID, "ghost"); !errors.Is(err, impersonate.ErrMissingUserProvider) {
+		t.Fatalf("nil guard err = %v, want ErrMissingUserProvider", err)
+	}
 }
+
+type nilGuardRegistry struct{}
+
+func (nilGuardRegistry) Guard(string) (impersonate.Guard, error) { return nil, nil }
+func (nilGuardRegistry) GuardNames() []string                    { return []string{"ghost"} }
 
 func TestRedirectsAndSanitizeBackURL(t *testing.T) {
 	t.Parallel()
@@ -585,4 +600,232 @@ func TestSessionRegenerateFailureAbortsTransition(t *testing.T) {
 	if mgr.IsImpersonating() || webGuard.User(ctx).AuthIdentifier() != admin.ID {
 		t.Fatal("failed Regenerate must leave original auth untouched")
 	}
+}
+
+type bareUserWithPassword struct {
+	id   string
+	pass string
+}
+
+func (u bareUserWithPassword) AuthIdentifier() string   { return u.id }
+func (u bareUserWithPassword) AuthPasswordHash() string { return u.pass }
+
+type prefixSealer struct{}
+
+func (prefixSealer) Seal(plain string) (string, error) { return "SEALED:" + plain, nil }
+func (prefixSealer) Open(cipher string) (string, bool) {
+	return strings.CutPrefix(cipher, "SEALED:")
+}
+
+func TestSecurityGateRegressionsCore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct Take ignores forged caller policy attributes on actor and target", func(t *testing.T) {
+		ctx, admin, member, superAdmin, _, webGuard, _, _, _, _, _, _, mgr := newTestFixture()
+		// Logged in as non-admin member; pass forged struct claiming AllowTake=true with member's ID.
+		webGuard.Login(member)
+		forgedActor := &impersonatetest.User{
+			ID:           member.ID,
+			PasswordHash: member.PasswordHash,
+			AllowTake:    true,
+			AllowTarget:  true,
+		}
+		if err := mgr.Take(ctx, forgedActor, admin, "web"); !errors.Is(err, impersonate.ErrCannotImpersonate) {
+			t.Fatalf("forged actor err = %v, want ErrCannotImpersonate", err)
+		}
+
+		// Logged in as real admin; pass forged target struct for superAdmin claiming AllowTarget=true.
+		webGuard.Login(admin)
+		forgedTarget := &impersonatetest.User{
+			ID:           superAdmin.ID,
+			PasswordHash: superAdmin.PasswordHash,
+			AllowTake:    false,
+			AllowTarget:  true,
+		}
+		if err := mgr.Take(ctx, admin, forgedTarget, "web"); !errors.Is(err, impersonate.ErrCannotBeImpersonated) {
+			t.Fatalf("forged target err = %v, want ErrCannotBeImpersonated", err)
+		}
+	})
+
+	t.Run("rejects ambiguous multi-guard authentication on Take", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, adminGuard, _, _, _, _, _, mgr := newTestFixture()
+		webGuard.Login(admin)
+		adminGuard.Login(admin)
+		if err := mgr.Take(ctx, admin, member, "web"); !errors.Is(err, impersonate.ErrMultipleGuardsAuthenticated) {
+			t.Fatalf("multi-guard Take err = %v, want ErrMultipleGuardsAuthenticated", err)
+		}
+	})
+
+	t.Run("Leave rejects out-of-band login even with same target ID", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, _, sess, _, _, mgr := newTestFixture()
+		webGuard.Login(admin)
+		if err := mgr.Take(ctx, admin, member, "web"); err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		// Simulate independent login regenerating session ID while keeping member logged in.
+		_ = sess.Regenerate()
+		if err := mgr.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("Leave after independent session regen err = %v, want ErrCorruptState", err)
+		}
+		if webGuard.Check(ctx) {
+			t.Fatal("expected active guard logged out on fail-closed Leave")
+		}
+	})
+
+	t.Run("Leave rejects missing or corrupt actor credential digest and Take rejects passwordless actor by default", func(t *testing.T) {
+		ctx := context.Background()
+		pwless := &impersonatetest.User{ID: "p1", AllowTake: true, AllowTarget: true}
+		target := &impersonatetest.User{ID: "p2", PasswordHash: "h2", AllowTake: false, AllowTarget: true}
+		g := impersonatetest.NewGuard("web", pwless, target)
+		g.Login(pwless)
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), impersonatetest.NewSession(), impersonatetest.NewGuardRegistry(g))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, pwless, target, "web"); !errors.Is(err, impersonate.ErrMissingCredential) {
+			t.Fatalf("passwordless actor err = %v, want ErrMissingCredential", err)
+		}
+
+		// With explicit AllowPasswordlessActors, Take and Leave succeed.
+		cfg := impersonate.DefaultConfig()
+		cfg.AllowPasswordlessActors = true
+		sess2 := impersonatetest.NewSession()
+		mgr2, err := impersonate.NewManager(cfg, sess2, impersonatetest.NewGuardRegistry(g))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr2.Take(ctx, pwless, target, "web"); err != nil {
+			t.Fatalf("passwordless opt-in Take: %v", err)
+		}
+		// Corrupt/remove the actor credential key -> Leave must fail closed!
+		sess2.Forget("_impersonate_actor_credential")
+		if err := mgr2.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("missing credential digest on Leave err = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("present-but-nil markers detected and failed logout retains quarantine markers", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, _, sess, _, _, mgr := newTestFixture()
+		sess.Put(impersonate.DefaultSessionKey, nil)
+		if !mgr.HasAnyImpersonationState() {
+			t.Fatal("present-but-nil session key must be detected by HasAnyImpersonationState")
+		}
+		sess.Forget(impersonate.DefaultSessionKey)
+
+		webGuard.Login(admin)
+		if err := mgr.Take(ctx, admin, member, "web"); err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		// Force both QuietLogout and Invalidate to fail during fail-closed cleanup.
+		webGuard.LogoutErr = errors.New("logout failed")
+		sess.InvalidateErr = errors.New("invalidate failed")
+		sess.Forget("_impersonate_actor_credential")
+
+		if err := mgr.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("Leave err = %v, want ErrCorruptState", err)
+		}
+		if !mgr.HasAnyImpersonationState() {
+			t.Fatal("failed logout cleanup must retain quarantine markers so protection stays active")
+		}
+	})
+
+	t.Run("multiple remember cookies sealed at rest and all expired on Take", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, sess, jar, _, _ := newTestFixture()
+		jar.Incoming["remember_web"] = "tok-1"
+		jar.Incoming["remember_web_legacy"] = "tok-2"
+		cfg := impersonate.DefaultConfig()
+		cfg.RememberPrefix = "custom_rem"
+		cfg.AdditionalRememberPrefixes = []string{"remember_web"}
+		jar.Incoming["custom_rem_1"] = "tok-3"
+		webGuard.Login(admin)
+
+		mgr, err := impersonate.NewManager(cfg, sess, reg, impersonate.WithCookieJar(jar), impersonate.WithCookieSealer(prefixSealer{}))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, admin, member, "web"); err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		if len(jar.Forgotten) != 3 {
+			t.Fatalf("expected all 3 remember cookies forgotten, got %v", jar.Forgotten)
+		}
+		raw, _ := sess.Get("custom_rem")
+		sealed := raw.([]impersonate.RememberCookie)
+		for _, rc := range sealed {
+			if !strings.HasPrefix(rc.Value, "SEALED:") {
+				t.Fatalf("expected sealed value in session, got %q", rc.Value)
+			}
+		}
+		if err := mgr.Leave(ctx); err != nil {
+			t.Fatalf("Leave: %v", err)
+		}
+		if jar.Queued["remember_web"] != "tok-1" || jar.Queued["remember_web_legacy"] != "tok-2" || jar.Queued["custom_rem_1"] != "tok-3" {
+			t.Fatalf("restored cookies = %+v", jar.Queued)
+		}
+	})
+
+	t.Run("GrantStore serializes concurrent Leave so only one succeeds", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, sess, _, _, _ := newTestFixture()
+		store := impersonate.NewMemoryGrantStore()
+		webGuard.Login(admin)
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), sess, reg, impersonate.WithGrantStore(store))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.Take(ctx, admin, member, "web"); err != nil {
+			t.Fatalf("Take: %v", err)
+		}
+		// Clone snapshot to simulate a racing second request with the same session.
+		snap := impersonatetest.NewSession()
+		snap.SessionID = sess.ID()
+		for k, v := range sess.All() {
+			snap.Put(k, v)
+		}
+		g2 := impersonatetest.NewGuard("web", admin, member)
+		g2.Login(member)
+		mgr2, err := impersonate.NewManager(impersonate.DefaultConfig(), snap, impersonatetest.NewGuardRegistry(g2), impersonate.WithGrantStore(store))
+		if err != nil {
+			t.Fatalf("NewManager 2: %v", err)
+		}
+		if err := mgr.Leave(ctx); err != nil {
+			t.Fatalf("first Leave: %v", err)
+		}
+		if err := mgr2.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
+			t.Fatalf("replayed/concurrent second Leave err = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("EventDispatchError reports committed transition when listener fails", func(t *testing.T) {
+		ctx, admin, member, _, _, webGuard, _, _, reg, sess, _, events, _ := newTestFixture()
+		events.TakeErr = errors.New("audit sink down")
+		webGuard.Login(admin)
+		mgr, err := impersonate.NewManager(impersonate.DefaultConfig(), sess, reg, impersonate.WithEventDispatcher(events))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		err = mgr.Take(ctx, admin, member, "web")
+		var evErr *impersonate.EventDispatchError
+		if !errors.As(err, &evErr) || !evErr.Committed || evErr.Event != "TakeImpersonation" {
+			t.Fatalf("expected committed EventDispatchError, got %v", err)
+		}
+		if !mgr.IsImpersonating() {
+			t.Fatal("expected transition committed despite listener error")
+		}
+	})
+
+	t.Run("config rejects reserved namespaces, dotted keys, and nil-guard returns MissingUserProvider", func(t *testing.T) {
+		for _, bad := range []string{"_auth", "_auth_x", "_impersonate_x", "errors", "url", "a.b", "password_hash_web"} {
+			cfg := impersonate.DefaultConfig()
+			cfg.SessionKey = bad
+			if err := cfg.Validate(); !errors.Is(err, impersonate.ErrInvalidConfig) {
+				t.Fatalf("SessionKey=%q: expected ErrInvalidConfig, got %v", bad, err)
+			}
+		}
+
+		ctx, admin, _, _, _, _, _, _, reg, _, _, _, mgr := newTestFixture()
+		reg.MarkNilGuard("nilguard")
+		if _, err := mgr.FindUserByID(ctx, admin.ID, "nilguard"); !errors.Is(err, impersonate.ErrMissingUserProvider) {
+			t.Fatalf("nil guard err = %v, want ErrMissingUserProvider", err)
+		}
+	})
 }

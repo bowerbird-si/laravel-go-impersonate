@@ -37,24 +37,35 @@ func (u *User) CanImpersonate() bool { return u.AllowTake }
 // CanBeImpersonated reports whether this synthetic user may be impersonated.
 func (u *User) CanBeImpersonated() bool { return u.AllowTarget }
 
-// Session is an in-memory [impersonate.Session] that tracks session ID and
-// CSRF token regenerations for assertions.
+// Session is an in-memory [impersonate.Session] that implements
+// [impersonate.SessionExister], [impersonate.SessionIDProvider], and
+// [impersonate.SessionInvalidator], tracking session ID and CSRF token
+// regenerations for assertions.
 type Session struct {
 	mu            sync.Mutex
-	ID            string
+	SessionID     string
 	CSRFToken     string
 	Regenerations int
+	Invalidations int
 	RegenerateErr error
+	InvalidateErr error
 	data          map[string]any
 }
 
 // NewSession creates an initialized in-memory session with deterministic IDs.
 func NewSession() *Session {
 	return &Session{
-		ID:        "sess-0",
+		SessionID: "sess-0",
 		CSRFToken: "csrf-0",
 		data:      map[string]any{},
 	}
+}
+
+// ID returns the current session identifier.
+func (s *Session) ID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.SessionID
 }
 
 // Get reads key from the session.
@@ -92,6 +103,14 @@ func (s *Session) Has(key string) bool {
 	return ok && v != nil
 }
 
+// Exists reports whether key is present in the session, even if its value is nil.
+func (s *Session) Exists(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.data[key]
+	return ok
+}
+
 // Regenerate advances the session ID and CSRF token unless RegenerateErr is set.
 func (s *Session) Regenerate() error {
 	s.mu.Lock()
@@ -100,8 +119,23 @@ func (s *Session) Regenerate() error {
 		return s.RegenerateErr
 	}
 	s.Regenerations++
-	s.ID = fmt.Sprintf("sess-%d", s.Regenerations)
+	s.SessionID = fmt.Sprintf("sess-%d", s.Regenerations)
 	s.CSRFToken = fmt.Sprintf("csrf-%d", s.Regenerations)
+	return nil
+}
+
+// Invalidate clears all session data and rotates the session ID and CSRF token.
+func (s *Session) Invalidate() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.InvalidateErr != nil {
+		return s.InvalidateErr
+	}
+	s.Invalidations++
+	s.Regenerations++
+	s.SessionID = fmt.Sprintf("sess-%d", s.Regenerations)
+	s.CSRFToken = fmt.Sprintf("csrf-%d", s.Regenerations)
+	s.data = map[string]any{}
 	return nil
 }
 
@@ -263,6 +297,7 @@ type GuardRegistry struct {
 	order   []string
 	guards  map[string]impersonate.Guard
 	invalid map[string]bool
+	nilSet  map[string]bool
 }
 
 // NewGuardRegistry constructs a registry from guards in priority order.
@@ -270,6 +305,7 @@ func NewGuardRegistry(guards ...*Guard) *GuardRegistry {
 	r := &GuardRegistry{
 		guards:  map[string]impersonate.Guard{},
 		invalid: map[string]bool{},
+		nilSet:  map[string]bool{},
 	}
 	for _, g := range guards {
 		if g == nil {
@@ -287,6 +323,12 @@ func (r *GuardRegistry) MarkInvalidProvider(name string) {
 	r.invalid[name] = true
 }
 
+// MarkNilGuard registers a guard name for which Guard(name) returns (nil, nil),
+// exercising the manager's nil-guard defensive path.
+func (r *GuardRegistry) MarkNilGuard(name string) {
+	r.nilSet[name] = true
+}
+
 // GuardNames returns registered guard names in priority order.
 func (r *GuardRegistry) GuardNames() []string {
 	out := make([]string, len(r.order))
@@ -299,6 +341,9 @@ func (r *GuardRegistry) Guard(name string) (impersonate.Guard, error) {
 	if r.invalid[name] {
 		return nil, &impersonate.GuardError{Kind: impersonate.ErrInvalidUserProvider, Guard: name}
 	}
+	if r.nilSet[name] {
+		return nil, nil
+	}
 	g, ok := r.guards[name]
 	if !ok {
 		return nil, &impersonate.GuardError{Kind: impersonate.ErrMissingUserProvider, Guard: name}
@@ -309,23 +354,25 @@ func (r *GuardRegistry) Guard(name string) (impersonate.Guard, error) {
 // EventRecorder records dispatched [impersonate.TakeEvent] and
 // [impersonate.LeaveEvent] notifications.
 type EventRecorder struct {
-	mu     sync.Mutex
-	Takes  []impersonate.TakeEvent
-	Leaves []impersonate.LeaveEvent
+	mu       sync.Mutex
+	Takes    []impersonate.TakeEvent
+	Leaves   []impersonate.LeaveEvent
+	TakeErr  error
+	LeaveErr error
 }
 
-// DispatchTake records event.
+// DispatchTake records event and returns TakeErr when set.
 func (r *EventRecorder) DispatchTake(_ context.Context, event impersonate.TakeEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Takes = append(r.Takes, event)
-	return nil
+	return r.TakeErr
 }
 
-// DispatchLeave records event.
+// DispatchLeave records event and returns LeaveErr when set.
 func (r *EventRecorder) DispatchLeave(_ context.Context, event impersonate.LeaveEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Leaves = append(r.Leaves, event)
-	return nil
+	return r.LeaveErr
 }

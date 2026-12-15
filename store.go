@@ -1,6 +1,9 @@
 package impersonate
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // Session abstracts server-side session storage used to persist impersonation
 // state across HTTP requests.
@@ -22,11 +25,40 @@ type Session interface {
 	Regenerate() error
 }
 
+// SessionExister is an optional interface implemented by [Session] backends
+// that distinguish present-but-nil keys from absent keys (such as
+// go.laravel.com/session.Session).
+type SessionExister interface {
+	Exists(key string) bool
+}
+
+// SessionIDProvider is an optional interface implemented by [Session] backends
+// that expose the current session ID. When implemented, [Manager] binds
+// impersonation restoration authority to the exact session ID produced by
+// Take's Regenerate() call so an independent login cannot inherit restoration.
+type SessionIDProvider interface {
+	ID() string
+}
+
+// SessionInvalidator is an optional interface implemented by [Session] backends
+// that can invalidate the entire session (clearing all keys and rotating ID
+// and CSRF token) during fail-closed cleanup.
+type SessionInvalidator interface {
+	Invalidate() error
+}
+
 // RememberCookie holds a saved remember-me cookie name and value while
 // impersonation is active.
 type RememberCookie struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
+}
+
+// CookieSealer encrypts and authenticates saved remember-me cookie values at
+// rest before they are written to session storage.
+type CookieSealer interface {
+	Seal(plaintext string) (string, error)
+	Open(ciphertext string) (string, bool)
 }
 
 // CookieJar reads incoming request cookies and queues outgoing cookie updates
@@ -42,6 +74,14 @@ type CookieJar interface {
 	// browser does not continue sending the impersonator's remember cookie
 	// during impersonation.
 	ForgetCookie(name string)
+}
+
+// CookieQueueChecker is an optional interface implemented by [CookieJar]
+// adapters that can report whether outgoing cookies will actually be flushed to
+// the HTTP response. When false and incoming remember cookies are present,
+// [Manager.Take] fails closed with [ErrNoCookieQueue].
+type CookieQueueChecker interface {
+	HasCookieQueue() bool
 }
 
 // Guard abstracts an authentication guard capable of quiet login and quiet
@@ -102,4 +142,111 @@ type LeaveEvent struct {
 type EventDispatcher interface {
 	DispatchTake(ctx context.Context, event TakeEvent) error
 	DispatchLeave(ctx context.Context, event LeaveEvent) error
+}
+
+// Grant represents a single-use server-side restoration authority for one
+// impersonation transition. Storing grants server-side prevents replay after
+// Leave and serializes concurrent Take/Leave races.
+type Grant struct {
+	Token             string
+	SourceSessionID   string
+	SessionID         string
+	ImpersonatorID    string
+	ImpersonatorGuard string
+	TargetID          string
+	TargetGuard       string
+	ActorCredDigest   string
+}
+
+// GrantStore persists single-use impersonation grants server-side.
+// Implementations must make [GrantStore.ClaimSourceSession] and
+// [GrantStore.Consume] atomic so concurrent Take or Leave requests cannot
+// complete the same transition twice.
+type GrantStore interface {
+	// ClaimSourceSession atomically claims sourceSessionID for an in-flight
+	// Take transition, returning false if another Take already claimed it.
+	ClaimSourceSession(ctx context.Context, sourceSessionID string) (bool, error)
+
+	// ReleaseSourceSession releases a claimed sourceSessionID if Take fails
+	// before committing.
+	ReleaseSourceSession(ctx context.Context, sourceSessionID string) error
+
+	// Create persists grant under grant.Token.
+	Create(ctx context.Context, grant Grant) error
+
+	// Consume atomically removes and returns the grant for token (single-use).
+	Consume(ctx context.Context, token string) (Grant, bool, error)
+
+	// Delete revokes any active grant for token.
+	Delete(ctx context.Context, token string) error
+}
+
+// MemoryGrantStore is a concurrent-safe in-memory [GrantStore] suitable for
+// single-process applications and tests. Multi-instance deployments should
+// provide a shared store (for example backed by Redis or a database).
+type MemoryGrantStore struct {
+	mu      sync.Mutex
+	grants  map[string]Grant
+	claimed map[string]bool
+}
+
+// NewMemoryGrantStore constructs an initialized [MemoryGrantStore].
+func NewMemoryGrantStore() *MemoryGrantStore {
+	return &MemoryGrantStore{
+		grants:  map[string]Grant{},
+		claimed: map[string]bool{},
+	}
+}
+
+// ClaimSourceSession atomically claims sourceSessionID if unclaimed.
+func (s *MemoryGrantStore) ClaimSourceSession(_ context.Context, sourceSessionID string) (bool, error) {
+	if sourceSessionID == "" {
+		return true, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimed[sourceSessionID] {
+		return false, nil
+	}
+	s.claimed[sourceSessionID] = true
+	return true, nil
+}
+
+// ReleaseSourceSession releases sourceSessionID after a failed Take.
+func (s *MemoryGrantStore) ReleaseSourceSession(_ context.Context, sourceSessionID string) error {
+	if sourceSessionID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.claimed, sourceSessionID)
+	return nil
+}
+
+// Create stores grant under grant.Token.
+func (s *MemoryGrantStore) Create(_ context.Context, grant Grant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.grants[grant.Token] = grant
+	return nil
+}
+
+// Consume atomically deletes and returns the grant for token.
+func (s *MemoryGrantStore) Consume(_ context.Context, token string) (Grant, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.grants[token]
+	if !ok {
+		return Grant{}, false, nil
+	}
+	delete(s.grants, token)
+	return g, true, nil
+}
+
+// Delete removes any grant stored under token.
+func (s *MemoryGrantStore) Delete(_ context.Context, token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.grants, token)
+	return nil
 }

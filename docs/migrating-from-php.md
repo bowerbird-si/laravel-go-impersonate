@@ -27,10 +27,12 @@ Map `lab404/laravel-impersonate` 1.7.8 configuration keys, routes, manager metho
 
 ## Deliberate differences from PHP
 
-1. **POST + CSRF routes (`routes.http_method`):** Replace `<a href="...">` impersonation links with `<form method="POST">` submissions carrying a `_token` field (or `X-CSRF-TOKEN` header). `GET /impersonate/take/{id}` and `GET /impersonate/leave` return HTTP 405 Method Not Allowed.
-2. **Manager-level policy and credential enforcement (`manager.take.policy_enforcement`):** `Manager.Take` enforces `CanImpersonate()`, `CanBeImpersonated()` (failing closed when unimplemented), actor identity matching, self-impersonation denial, nested-impersonation denial, session regeneration on both take and leave, redirect validation, and impersonator credential-change checks on leave. Refused `canBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
-3. **Login and logout clearing (`listener.clear_on_login_logout`):** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation state). If your application performs a manual `auth.Login` without logging out first, call `laravelimpersonate.Clear(r)`.
-4. **Template helpers instead of Blade directives (`blade.directives`):** Use the `impersonating`, `canImpersonate`, and `canBeImpersonated` `html/template` functions registered automatically by `Package.Register`.
+1. **POST + CSRF routes (`routes.http_method`):** Replace `<a href="...">` impersonation links with `<form method="POST">` submissions carrying a CSRF token (`{{csrfField}}` or `X-CSRF-TOKEN` header). Both handlers verify the current session CSRF token directly (rejecting stale or missing tokens even with `Sec-Fetch-Site: same-origin`), and `GET /impersonate/take/{id}` and `GET /impersonate/leave` return HTTP 405 Method Not Allowed with `Cache-Control: no-store`.
+2. **Manager-level policy and credential enforcement (`manager.take.policy_enforcement`):** `Manager.Take` loads authoritative actor and target principals from the guard and provider, enforces `CanImpersonate()` and `CanBeImpersonated()`, rejects multi-guard, self, and nested impersonation, regenerates sessions on both take and leave, binds leave to the target, session ID, single-use server-side grant, and actor credential digest (unless `AllowPasswordlessActors` is explicitly enabled), and validates redirects. Refused `canBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
+3. **Fail-closed policy defaults (`model.can_impersonate`, `model.can_be_impersonated`):** Go fails closed when a user type does not implement `ImpersonatorPolicy` or `ImpersonatablePolicy` (and no custom `Policy` callback is configured), whereas PHP's `Impersonate` trait defaults both hooks to `true`.
+4. **Normalized target guard (`manager.get_impersonator_guard_using_name`):** When `guardName` is omitted on `Take`, Go stores `DefaultImpersonatorGuard` (`"web"`) rather than `null` so `Leave` always binds to an explicit guard.
+5. **Login and logout clearing (`listener.clear_on_login_logout`):** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation state), and `Leave` also rejects sessions whose ID changed after an independent login. If your application performs a manual `auth.Login` without logging out first, call `laravelimpersonate.Clear(r)`.
+6. **Template helpers instead of Blade directives (`blade.directives`):** Use the `impersonating`, `canImpersonate`, and `canBeImpersonated` `html/template` functions registered automatically by `Package.Register`.
 
 ## Before and after
 
@@ -47,7 +49,7 @@ Go `html/template` POST form:
 ```html
 {{if canImpersonate}}
 <form method="POST" action="/impersonate/take/{{.User.ID}}">
-	<input type="hidden" name="_token" value="{{.CSRFToken}}">
+	{{csrfField}}
 	<button type="submit">Impersonate</button>
 </form>
 {{end}}

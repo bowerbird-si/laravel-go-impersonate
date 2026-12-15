@@ -5,7 +5,7 @@ Install `laravel-go-impersonate`, implement the two policy methods on your user 
 ## Prerequisites
 
 - Go 1.27 or newer.
-- A Laravel for Go (`go.laravel.com` v0.3.0) application using the `web` middleware stack (`StartSession`, `EncryptCookies`, `ValidateCSRFToken`, and `auth.Session[User]{}`).
+- A Laravel for Go (`go.laravel.com` v0.3.0) application using a server-side session driver (`database`, `redis`, `file`, or `memory`; stateless `SESSION_DRIVER=cookie` is rejected at startup) and the `web` middleware stack (`StartSession`, `EncryptCookies`, `ValidateCSRFToken`, and `auth.Session[User]{}`).
 
 ## Installation
 
@@ -33,7 +33,7 @@ func (u User) CanBeImpersonated() bool   { return !u.IsAdmin }
 
 ## 2. Register the package and routes
 
-Add `laravelimpersonate.New[User]()` to `laravel.Options.Packages` and mount `laravelimpersonate.Routes[User](route)` inside `Routes.Web`.
+Add `laravelimpersonate.New[User]()` to `laravel.Options.Packages` and mount `laravelimpersonate.Routes[User](route)` inside `Routes.Web`. If you configure a custom user provider in `laravel.Options.Users`, pass the same provider to `cfg.Users` (see [Custom user providers and multiple guards](configuration.md#custom-user-providers-and-multiple-guards)).
 
 ```go
 package main
@@ -83,19 +83,19 @@ func appOptions() laravel.Options {
 
 ## 3. Submit POST forms with a CSRF token
 
-Built-in routes accept `POST` only and require a valid CSRF token:
+Built-in routes accept `POST` only and verify the current session CSRF token (Laravel for Go's `view` package provides `{{csrfField}}`, or you can pass `r.Session().Token()` explicitly):
 
 ```html
 {{if canImpersonate}}
 <form method="POST" action="/impersonate/take/{{.Target.ID}}">
-	<input type="hidden" name="_token" value="{{.CSRFToken}}">
+	{{csrfField}}
 	<button type="submit">Impersonate</button>
 </form>
 {{end}}
 
 {{if impersonating}}
 <form method="POST" action="/impersonate/leave">
-	<input type="hidden" name="_token" value="{{.CSRFToken}}">
+	{{csrfField}}
 	<button type="submit">Leave impersonation</button>
 </form>
 {{end}}

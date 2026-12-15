@@ -81,16 +81,18 @@ Follows [lab404/laravel-impersonate](https://github.com/404labfr/laravel-imperso
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 42 | 38 | 4 | 0 | 54 | 2026-12-15 |
+| full | 42 | 35 | 7 | 0 | 54 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-impersonate/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
-- **`routes.http_method`:** Built-in routes register `POST /impersonate/take/{id}/{guardName?}` and `POST /impersonate/leave` protected by Laravel for Go's `ValidateCSRFToken` middleware rather than `GET` routes, preventing cross-site requests and link prefetches from triggering identity switches.
-- **`manager.take.policy_enforcement`:** `Manager.Take` enforces `CanImpersonate()`, `CanBeImpersonated()` (failing closed when unimplemented), active actor identity matching, self-impersonation denial, nested-impersonation denial, session regeneration on both take and leave, same-origin redirect validation, and impersonator credential-change verification on leave. Refused `CanBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
-- **`listener.clear_on_login_logout`:** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation keys); call `laravelimpersonate.Clear(r)` on custom login switches.
+- **`routes.http_method`:** Built-in routes register `POST /impersonate/take/{id}/{guardName?}` and `POST /impersonate/leave` with explicit session CSRF token verification (in addition to `ValidateCSRFToken`) and `Cache-Control: no-store`, rather than `GET` routes, preventing cross-site requests, link prefetches, and stale tokens from triggering identity switches.
+- **`manager.take.policy_enforcement`:** `Manager.Take` loads authoritative actor and target principals from the guard and provider, enforces `CanImpersonate()`, `CanBeImpersonated()` (failing closed when unimplemented), single-guard authentication, self/nested refusal, session regeneration on both take and leave, server-side single-use grant binding, same-origin redirect validation, and mandatory impersonator credential-change verification on leave (unless `AllowPasswordlessActors` is explicitly enabled). Refused `CanBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
+- **`model.can_impersonate` & `model.can_be_impersonated`:** Go fails closed when a user type does not implement `ImpersonatorPolicy` or `ImpersonatablePolicy` (and no `Policy` callback is configured), whereas PHP's `Impersonate` trait defaults both methods to `true`.
+- **`manager.get_impersonator_guard_using_name`:** When `guardName` is omitted on `Take`, Go normalizes the stored guard-using session key to `DefaultImpersonatorGuard` (`"web"`) instead of storing `null`, so `Leave` always binds to an explicit target guard.
+- **`listener.clear_on_login_logout`:** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation keys), and `Leave` also rejects sessions whose ID changed after an independent login; call `laravelimpersonate.Clear(r)` on custom login switches.
 - **`blade.directives`:** Laravel for Go renders `html/template` views rather than PHP Blade; `Package.Register` provides the equivalent `impersonating`, `canImpersonate`, and `canBeImpersonated` template functions via `app.ViewFuncs`.
 
 ## Installation and configuration
@@ -106,7 +108,7 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-29 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+32 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
+	"go.laravel.com/urls"
 	"go.laravel.com/web"
 
 	"github.com/bowerbird-si/laravel-go-impersonate"
@@ -95,15 +96,49 @@ func TestControllerAndMiddlewareMatchPHPFixtures(t *testing.T) {
 		t.Run(h.ID, func(t *testing.T) {
 			switch h.ID {
 			case "routes-and-middleware-registered":
-				// Deliberate security hardening: routes are POST-only (GET returns 405).
+				// Deliberate security hardening: routes are POST-only (GET returns 405),
+				// and route names "impersonate" and "impersonate.leave" match PHP.
 				users := newTestUserStore()
-				app, _, _ := newTestApp(t, users, nil)
-				b := newBrowser(app)
-				if r := b.do(http.MethodGet, "/impersonate/take/2", nil, nil); r.Code != http.StatusMethodNotAllowed {
-					t.Fatalf("GET take status = %d, want 405", r.Code)
+				app, err := laravel.New(laravel.Options{
+					Env: config.NewEnv(map[string]string{
+						"APP_ENV":        "testing",
+						"APP_KEY":        testAppKey(),
+						"APP_URL":        "https://app.example.test",
+						"SESSION_DRIVER": "memory",
+					}),
+					Users:    []laravel.UserProvider{laravel.Users[testUser](users)},
+					Packages: []laravel.Package{laravelimpersonate.New[testUser](func(cfg *laravelimpersonate.Config[testUser]) { cfg.Users = users })},
+					Middleware: func(m *laravel.Middleware, _ *config.Config) {
+						m.Web.Append(auth.Session[testUser]{})
+					},
+					Routes: laravel.Routes{
+						Web: func(route *routing.Router, _ *config.Config) {
+							laravelimpersonate.Routes[testUser](route)
+							route.Get("/route-names", func(r *web.Request) *web.Response {
+								takeURL, err1 := urls.Route(r, "impersonate", "id", "2")
+								takeGuardURL, err2 := urls.Route(r, "impersonate", "id", "2", "guardName", "admin")
+								leaveURL, err3 := urls.Route(r, "impersonate.leave")
+								if err1 != nil || err2 != nil || err3 != nil {
+									return web.Text("err").WithStatus(http.StatusInternalServerError)
+								}
+								return web.Text(takeURL + "|" + takeGuardURL + "|" + leaveURL)
+							})
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("laravel.New: %v", err)
 				}
-				if r := b.do(http.MethodGet, "/impersonate/leave", nil, nil); r.Code != http.StatusMethodNotAllowed {
-					t.Fatalf("GET leave status = %d, want 405", r.Code)
+				b := newBrowser(app)
+				rNames := b.do(http.MethodGet, "/route-names", nil, nil)
+				if rNames.Code != http.StatusOK || rNames.Body.String() != "https://app.example.test/impersonate/take/2|https://app.example.test/impersonate/take/2/admin|https://app.example.test/impersonate/leave" {
+					t.Fatalf("route names = %d %q", rNames.Code, rNames.Body.String())
+				}
+				if r := b.do(http.MethodGet, "/impersonate/take/2", nil, nil); r.Code != http.StatusMethodNotAllowed || r.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("GET take status = %d Cache-Control=%q, want 405 no-store", r.Code, r.Header().Get("Cache-Control"))
+				}
+				if r := b.do(http.MethodGet, "/impersonate/leave", nil, nil); r.Code != http.StatusMethodNotAllowed || r.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("GET leave status = %d Cache-Control=%q, want 405 no-store", r.Code, r.Header().Get("Cache-Control"))
 				}
 
 			case "controller-take-success-default":

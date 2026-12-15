@@ -321,11 +321,11 @@ func TestCoreManagerFlowsMatchPHPFixtures(t *testing.T) {
 			case "take-and-leave-same-guard":
 				env := newPHPFixtureEnv(t, impersonate.DefaultConfig())
 				env.webGuard.Login(env.admin)
-				sessID0 := env.session.ID
+				sessID0 := env.session.ID()
 				if err := env.mgr.Take(ctx, env.admin, env.member, "web"); err != nil {
 					t.Fatalf("Take: %v", err)
 				}
-				if !env.mgr.IsImpersonating() || env.session.ID == sessID0 {
+				if !env.mgr.IsImpersonating() || env.session.ID() == sessID0 {
 					t.Fatal("expected impersonating with regenerated session")
 				}
 				if env.webGuard.User(ctx).AuthIdentifier() != "2" {
@@ -343,11 +343,11 @@ func TestCoreManagerFlowsMatchPHPFixtures(t *testing.T) {
 				if len(env.events.Takes) != 1 || env.events.Takes[0].Impersonator.AuthIdentifier() != "1" || env.events.Takes[0].Impersonated.AuthIdentifier() != "2" {
 					t.Fatalf("unexpected Take events: %+v", env.events.Takes)
 				}
-				sessID1 := env.session.ID
+				sessID1 := env.session.ID()
 				if err := env.mgr.Leave(ctx); err != nil {
 					t.Fatalf("Leave: %v", err)
 				}
-				if env.mgr.IsImpersonating() || env.session.ID == sessID1 {
+				if env.mgr.IsImpersonating() || env.session.ID() == sessID1 {
 					t.Fatal("expected leave cleared impersonation and regenerated session")
 				}
 				if env.webGuard.User(ctx).AuthIdentifier() != "1" {
@@ -456,9 +456,9 @@ func TestCoreManagerFlowsMatchPHPFixtures(t *testing.T) {
 				if !ok {
 					t.Fatal("remember cookie not saved in session")
 				}
-				rc, ok := saved.(impersonate.RememberCookie)
-				if !ok || rc.Name != tc.Input.CookieName || rc.Value != tc.Input.CookieValue {
-					t.Fatalf("saved cookie = %#v", saved)
+				rcs, ok := saved.([]impersonate.RememberCookie)
+				if !ok || len(rcs) != 1 || rcs[0].Name != tc.Input.CookieName || rcs[0].Value != tc.Input.CookieValue {
+					t.Fatalf("saved cookies = %#v", saved)
 				}
 				if err := env.mgr.Leave(ctx); err != nil {
 					t.Fatalf("Leave: %v", err)
@@ -607,10 +607,26 @@ func TestCoreModelAndHelpersMatchPHPFixtures(t *testing.T) {
 			env := newPHPFixtureEnv(t, impersonate.DefaultConfig())
 			switch h.ID {
 			case "trait-defaults-allow-both":
-				// Go fails closed by default when a user does not implement
-				// ImpersonatorPolicy/ImpersonatablePolicy; verify explicit hook values.
+				// Deliberate divergence: Go fails closed (false) when a user type does
+				// not implement ImpersonatorPolicy/ImpersonatablePolicy; explicit
+				// implementations evaluate the user's hook methods.
+				bare1 := bareUser{id: "1"}
+				bare2 := bareUser{id: "2"}
+				bareGuard := impersonatetest.NewGuard("web", bare1, bare2)
+				bareGuard.Login(bare1)
+				bareMgr, err := impersonate.NewManager(
+					impersonate.DefaultConfig(),
+					impersonatetest.NewSession(),
+					impersonatetest.NewGuardRegistry(bareGuard),
+				)
+				if err != nil {
+					t.Fatalf("NewManager: %v", err)
+				}
+				if bareMgr.CanImpersonate(ctx, "web") || bareMgr.CanBeImpersonated(ctx, bare2, "web") {
+					t.Fatal("expected fail-closed false for bare user without policy interfaces")
+				}
 				if !env.admin.CanImpersonate() || !env.admin.CanBeImpersonated() {
-					t.Fatal("admin hooks should be true")
+					t.Fatal("explicit admin hooks should be true")
 				}
 			case "trait-lifecycle-and-hooks":
 				if !env.admin.CanImpersonate() || env.member.CanImpersonate() || !env.member.CanBeImpersonated() || env.protected.CanBeImpersonated() {
