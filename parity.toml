@@ -5,37 +5,531 @@ schema = 1
 [upstream]
 package = "lab404/laravel-impersonate"
 version = "1.7.8"
-commit = "0008a39da8914cc946b6a5ed211230708ee736b3"     # the full commit SHA of that release
+commit = "0008a39da8914cc946b6a5ed211230708ee736b3"
 license = "MIT"
 url = "https://github.com/404labfr/laravel-impersonate"
 
-[environment]
-# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
-
-[environment.packages]
-"lab404/laravel-impersonate" = "1.7.8"
-
-[regenerate]
-setup = "install-php-extensions @composer >/dev/null"
-command = "conformance/generate.sh"
-outputs = ["conformance/fixtures"]
-
 [fixtures]
-count = 0
-source = "self"
+# The fixtures come from their owner, the Rust port of lab404/laravel-impersonate.
+# `scripts/kit parity sync` copies them into `path`; ability ids are shared.
+count = 54
+source = "github.com/bowerbird-si/laravel-rust-impersonate@0e5c06b919ec10db6b8ad9ac28a813d5baf91a8b:conformance/fixtures"
+path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# ---------------------------------------------------------------------------
+# Configuration defaults (config/laravel-impersonate.php)
+# ---------------------------------------------------------------------------
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of lab404/laravel-impersonate"
-status = "planned"
+id = "config.session_key"
+upstream = "config('laravel-impersonate.session_key') (default 'impersonated_by')"
+status = "covered"
 core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-session-key",
+]
+
+[[ability]]
+id = "config.session_guard"
+upstream = "config('laravel-impersonate.session_guard') (default 'impersonator_guard')"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-session-guard",
+]
+
+[[ability]]
+id = "config.session_guard_using"
+upstream = "config('laravel-impersonate.session_guard_using') (default 'impersonator_guard_using')"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-session-guard-using",
+]
+
+[[ability]]
+id = "config.default_impersonator_guard"
+upstream = "config('laravel-impersonate.default_impersonator_guard') (default 'web')"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-default-impersonator-guard",
+]
+
+[[ability]]
+id = "config.take_redirect_to"
+upstream = "config('laravel-impersonate.take_redirect_to') (default '/')"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-take-redirect-to",
+]
+
+[[ability]]
+id = "config.leave_redirect_to"
+upstream = "config('laravel-impersonate.leave_redirect_to') (default '/')"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreConfigDefaultsMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestAdapterConfigDefaultsMatchPHPFixtures",
+  "testdata/conformance/config-defaults.json#config-default-leave-redirect-to",
+]
+
+# ---------------------------------------------------------------------------
+# ImpersonateManager (src/Services/ImpersonateManager.php)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "manager.find_user_by_id"
+upstream = "ImpersonateManager::findUserById($id, $guardName = null)"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestFindUserByIDAndProviderErrors",
+  "testdata/conformance/manager-flows.json#find-user-default-guard",
+  "testdata/conformance/manager-flows.json#find-user-explicit-guard-otheruser",
+  "testdata/conformance/manager-flows.json#find-user-not-found",
+]
+
+[[ability]]
+id = "manager.is_impersonating"
+upstream = "ImpersonateManager::isImpersonating(): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "testdata/conformance/manager-flows.json#state-initial-not-impersonating",
+]
+
+[[ability]]
+id = "manager.get_impersonator_id"
+upstream = "ImpersonateManager::getImpersonatorId()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
+]
+
+[[ability]]
+id = "manager.get_impersonator"
+upstream = "ImpersonateManager::getImpersonator()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "testdata/conformance/manager-flows.json#take-and-leave-different-tables",
+]
+
+[[ability]]
+id = "manager.get_impersonator_guard_name"
+upstream = "ImpersonateManager::getImpersonatorGuardName()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestCrossGuardTakeAndLeave",
+  "testdata/conformance/manager-flows.json#take-and-leave-cross-guard",
+]
+
+[[ability]]
+id = "manager.get_impersonator_guard_using_name"
+upstream = "ImpersonateManager::getImpersonatorGuardUsingName()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestCrossGuardTakeAndLeave",
+  "testdata/conformance/manager-flows.json#take-and-leave-null-target-guard",
+]
+
+[[ability]]
+id = "manager.get_current_auth_guard_name"
+upstream = "ImpersonateManager::getCurrentAuthGuardName()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "testdata/conformance/manager-flows.json#current-auth-guard-web",
+  "testdata/conformance/manager-flows.json#current-auth-guard-admin",
+  "testdata/conformance/manager-flows.json#current-auth-guard-otheruser",
+]
+
+[[ability]]
+id = "manager.take"
+upstream = "ImpersonateManager::take($from, $to, $guardName = null)"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "impersonate_test.go::TestCrossGuardTakeAndLeave",
+  "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
+]
+
+[[ability]]
+id = "manager.leave"
+upstream = "ImpersonateManager::leave(): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "conformance_core_test.go::TestLeaveFailsClosedWhenImpersonatorPasswordChanged",
+  "impersonate_test.go::TestLeaveFailsClosedOnCorruptStateOrDeletedImpersonator",
+  "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
+]
+
+[[ability]]
+id = "manager.clear"
+upstream = "ImpersonateManager::clear()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestHelpersAndClear",
+  "testdata/conformance/manager-flows.json#clear-removes-session-keys",
+]
+
+[[ability]]
+id = "manager.session_key_getters"
+upstream = "ImpersonateManager::getSessionKey / getSessionGuard / getSessionGuardUsing / getDefaultSessionGuard"
+status = "covered"
+core = false
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "testdata/conformance/manager-flows.json#custom-session-keys-config",
+]
+
+[[ability]]
+id = "manager.get_take_redirect_to"
+upstream = "ImpersonateManager::getTakeRedirectTo(): string"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestRedirectsAndSanitizeBackURL",
+  "testdata/conformance/manager-flows.json#redirect-uri",
+  "testdata/conformance/manager-flows.json#redirect-back-keyword",
+  "testdata/conformance/manager-flows.json#redirect-named-route",
+]
+
+[[ability]]
+id = "manager.get_leave_redirect_to"
+upstream = "ImpersonateManager::getLeaveRedirectTo(): string (including laravel-impersonate:leave_redirect_to session override)"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestRedirectsAndSanitizeBackURL",
+  "testdata/conformance/manager-flows.json#redirect-leave-session-override",
+]
+
+[[ability]]
+id = "manager.remember_cookie"
+upstream = "ImpersonateManager remember_web cookie preservation across take/leave without mutating remember_token"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestRememberCookieSavedForgottenAndRestored",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/manager-flows.json#remember-cookie-preserved-across-take-leave",
+]
+
+[[ability]]
+id = "manager.take.policy_enforcement"
+upstream = "ImpersonateManager::take() policy hooks, self/nested refusal, actor check, and credential binding"
+status = "diverged"
+core = true
+reason = "Manager.Take enforces CanImpersonate(), CanBeImpersonated() (failing closed when unimplemented), active actor identity matching, self-impersonation refusal, nested-impersonation refusal, session regeneration, redirect validation, and impersonator credential-change verification on every call so programmatic callers cannot bypass security checks."
+tests = [
+  "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
+  "impersonate_test.go::TestSecuritySelfNestedAndUnauthenticatedTakeRejected",
+  "conformance_core_test.go::TestLeaveFailsClosedWhenImpersonatorPasswordChanged",
+]
+
+# ---------------------------------------------------------------------------
+# SessionGuard (src/Guard/SessionGuard.php)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "guard.quiet_login"
+upstream = "SessionGuard::quietLogin($user)"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "testdata/conformance/manager-flows.json#quiet-login-and-quiet-logout",
+]
+
+[[ability]]
+id = "guard.quiet_logout"
+upstream = "SessionGuard::quietLogout()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestTakeAndLeaveSameGuard",
+  "testdata/conformance/manager-flows.json#quiet-login-and-quiet-logout",
+]
+
+# ---------------------------------------------------------------------------
+# Model trait / interfaces (src/Models/Impersonate.php)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "model.can_impersonate"
+upstream = "Impersonate::canImpersonate(): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
+  "testdata/conformance/model-and-helpers.json#trait-defaults-allow-both",
+]
+
+[[ability]]
+id = "model.can_be_impersonated"
+upstream = "Impersonate::canBeImpersonated(): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "impersonate_test.go::TestSecurityPolicyHooksEnforcedOnEveryTake",
+  "testdata/conformance/model-and-helpers.json#trait-defaults-allow-both",
+]
+
+[[ability]]
+id = "model.impersonate"
+upstream = "Impersonate::impersonate($user, $guardName = null)"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/model-and-helpers.json#trait-lifecycle-and-hooks",
+]
+
+[[ability]]
+id = "model.is_impersonated"
+upstream = "Impersonate::isImpersonated(): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/model-and-helpers.json#trait-lifecycle-and-hooks",
+]
+
+[[ability]]
+id = "model.leave_impersonation"
+upstream = "Impersonate::leaveImpersonation()"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/model-and-helpers.json#trait-lifecycle-and-hooks",
+]
+
+# ---------------------------------------------------------------------------
+# Events & listeners (src/Events/*, src/ImpersonateServiceProvider.php)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "event.take_impersonation"
+upstream = "Lab404\\Impersonate\\Events\\TakeImpersonation"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
+]
+
+[[ability]]
+id = "event.leave_impersonation"
+upstream = "Lab404\\Impersonate\\Events\\LeaveImpersonation"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/manager-flows.json#take-and-leave-same-guard",
+]
+
+[[ability]]
+id = "listener.clear_on_login_logout"
+upstream = "ImpersonateServiceProvider Login and Logout listeners calling clear()"
+status = "diverged"
+core = true
+reason = "go.laravel.com/auth v0.3.0 does not emit Login or Logout events; auth.Logout invalidates the entire session automatically, and applications performing custom login switches call laravelimpersonate.Clear(r) or Manager.Clear() explicitly."
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestViewFuncsAndClear",
+  "testdata/conformance/manager-flows.json#login-event-clears-impersonation",
+  "testdata/conformance/manager-flows.json#logout-event-clears-impersonation",
+]
+
+# ---------------------------------------------------------------------------
+# HTTP Controller, routes, and middleware
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "controller.take"
+upstream = "ImpersonateController::take($request, $id, $guardName = null)"
+status = "covered"
+core = true
+tests = [
+  "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "laravelimpersonate/impersonate_test.go::TestSecurityPoliciesSelfNestedDeletedAndMiddleware",
+  "testdata/conformance/controller-and-middleware.json#controller-take-success-default",
+  "testdata/conformance/controller-and-middleware.json#controller-take-self-same-guard-forbidden",
+  "testdata/conformance/controller-and-middleware.json#controller-take-nested-forbidden",
+]
+
+[[ability]]
+id = "controller.leave"
+upstream = "ImpersonateController::leave()"
+status = "covered"
+core = true
+tests = [
+  "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
+  "laravelimpersonate/conformance_test.go::TestHTTPLeaveFailsClosedWhenImpersonatorPasswordChanges",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/controller-and-middleware.json#controller-leave-success-default",
+  "testdata/conformance/controller-and-middleware.json#controller-leave-not-impersonating-forbidden",
+]
+
+[[ability]]
+id = "routes.macro"
+upstream = "Route::impersonate() registering impersonate and impersonate.leave routes"
+status = "covered"
+core = true
+tests = [
+  "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestMultiGuardHTTPFlowAndAutoRoutes",
+  "testdata/conformance/controller-and-middleware.json#routes-and-middleware-registered",
+]
+
+[[ability]]
+id = "routes.http_method"
+upstream = "GET /impersonate/take/{id}/{guardName?} and GET /impersonate/leave"
+status = "diverged"
+core = true
+reason = "Built-in impersonation routes register POST endpoints protected by Laravel for Go's ValidateCSRFToken middleware rather than GET endpoints, preventing cross-site requests and link prefetches from triggering identity switches."
+tests = [
+  "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestPostCSRFTakeLeaveRegenerationEventsAndRememberCookie",
+  "testdata/conformance/controller-and-middleware.json#routes-and-middleware-registered",
+]
+
+[[ability]]
+id = "middleware.protect_from_impersonation"
+upstream = "ProtectFromImpersonation middleware (impersonate.protect)"
+status = "covered"
+core = true
+tests = [
+  "laravelimpersonate/conformance_test.go::TestControllerAndMiddlewareMatchPHPFixtures",
+  "laravelimpersonate/impersonate_test.go::TestSecurityPoliciesSelfNestedDeletedAndMiddleware",
+  "testdata/conformance/controller-and-middleware.json#middleware-protect-allows-when-not-impersonating",
+  "testdata/conformance/controller-and-middleware.json#middleware-protect-blocks-when-impersonating",
+]
+
+# ---------------------------------------------------------------------------
+# Helpers and Blade directives (src/helpers.php, ImpersonateServiceProvider)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "helper.can_impersonate"
+upstream = "can_impersonate(?string $guard = null): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "impersonate_test.go::TestHelpersAndClear",
+  "testdata/conformance/model-and-helpers.json#helpers-guest",
+  "testdata/conformance/model-and-helpers.json#helpers-authenticated-admin",
+  "testdata/conformance/model-and-helpers.json#helpers-authenticated-member",
+]
+
+[[ability]]
+id = "helper.can_be_impersonated"
+upstream = "can_be_impersonated(Authenticatable $user, ?string $guard = null): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "impersonate_test.go::TestHelpersAndClear",
+  "testdata/conformance/model-and-helpers.json#helpers-authenticated-admin",
+  "testdata/conformance/model-and-helpers.json#helpers-while-impersonating",
+]
+
+[[ability]]
+id = "helper.is_impersonating"
+upstream = "is_impersonating(?string $guard = null): bool"
+status = "covered"
+core = true
+tests = [
+  "conformance_core_test.go::TestCoreModelAndHelpersMatchPHPFixtures",
+  "impersonate_test.go::TestHelpersAndClear",
+  "testdata/conformance/model-and-helpers.json#helpers-while-impersonating",
+]
+
+[[ability]]
+id = "blade.directives"
+upstream = "@impersonating / @canImpersonate / @canBeImpersonated Blade directives"
+status = "diverged"
+core = false
+reason = "Laravel for Go renders html/template views rather than PHP Blade; Package.Register registers the equivalent impersonating, canImpersonate, and canBeImpersonated template functions via app.ViewFuncs."
+tests = [
+  "laravelimpersonate/impersonate_test.go::TestViewFuncsAndClear",
+  "testdata/conformance/model-and-helpers.json#blade-directives-compile",
+]
+
+# ---------------------------------------------------------------------------
+# Exceptions (src/Exceptions/*)
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "exception.missing_user_provider"
+upstream = "Lab404\\Impersonate\\Exceptions\\MissingUserProvider"
+status = "covered"
+core = false
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestFindUserByIDAndProviderErrors",
+  "testdata/conformance/manager-flows.json#find-user-missing-provider",
+]
+
+[[ability]]
+id = "exception.invalid_user_provider"
+upstream = "Lab404\\Impersonate\\Exceptions\\InvalidUserProvider"
+status = "covered"
+core = false
+tests = [
+  "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
+  "impersonate_test.go::TestFindUserByIDAndProviderErrors",
+  "testdata/conformance/manager-flows.json#find-user-invalid-provider",
+]

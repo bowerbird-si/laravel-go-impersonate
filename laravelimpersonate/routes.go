@@ -145,6 +145,7 @@ func mapLeaveError(err error) *web.Response {
 	switch {
 	case errors.Is(err, impersonate.ErrNotImpersonating),
 		errors.Is(err, impersonate.ErrCorruptState),
+		errors.Is(err, impersonate.ErrCredentialChanged),
 		errors.Is(err, impersonate.ErrUserNotFound),
 		errors.Is(err, impersonate.ErrMissingUserProvider),
 		errors.Is(err, impersonate.ErrInvalidUserProvider):

@@ -2,11 +2,19 @@ package impersonate
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 )
+
+// actorCredentialSessionKey stores a SHA-256 digest of the impersonator's
+// password hash at Take time so Leave fails closed if the impersonator's
+// credentials changed while impersonation was active.
+const actorCredentialSessionKey = "_impersonate_actor_credential"
 
 // Option configures a [Manager] constructed with [NewManager].
 type Option func(*Manager)
@@ -315,6 +323,11 @@ func (m *Manager) Take(ctx context.Context, from, to User, guardName string) err
 	m.session.Put(m.config.SessionKey, fromID)
 	m.session.Put(m.config.SessionGuard, currentGuardName)
 	m.session.Put(m.config.SessionGuardUsing, guardName)
+	if digest, ok := userCredentialDigest(from); ok {
+		m.session.Put(actorCredentialSessionKey, digest)
+	} else {
+		m.session.Forget(actorCredentialSessionKey)
+	}
 
 	if hasRemember {
 		m.session.Put(m.config.RememberPrefix, RememberCookie{
@@ -444,6 +457,15 @@ func (m *Manager) Leave(ctx context.Context) error {
 		return ErrUserNotFound
 	}
 
+	// Verify the impersonator's credentials did not change while impersonating.
+	if expectedDigest, hasDigest := m.sessionString(actorCredentialSessionKey); hasDigest && expectedDigest != "" {
+		currentDigest, ok := userCredentialDigest(impersonator)
+		if !ok || subtle.ConstantTimeCompare([]byte(expectedDigest), []byte(currentDigest)) != 1 {
+			m.failClosedCleanup(ctx, usingGuardName)
+			return ErrCredentialChanged
+		}
+	}
+
 	// Regenerate session ID and CSRF token before restoring original identity.
 	if err := m.session.Regenerate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrSessionRegenerate, err)
@@ -494,6 +516,7 @@ func (m *Manager) Clear() {
 		m.config.SessionGuard,
 		m.config.SessionGuardUsing,
 		m.config.RememberPrefix,
+		actorCredentialSessionKey,
 		LeaveRedirectToSessionKey,
 	)
 }
@@ -504,6 +527,7 @@ func (m *Manager) clearImpersonationKeys() {
 		m.config.SessionGuard,
 		m.config.SessionGuardUsing,
 		m.config.RememberPrefix,
+		actorCredentialSessionKey,
 	)
 }
 
@@ -696,11 +720,31 @@ func (m *Manager) syncPasswordHashOnSwitch(fromGuard, toGuard string, nextUser U
 	if toKey == "" {
 		return
 	}
-	if provider, ok := nextUser.(PasswordHashProvider); ok {
-		if hash := provider.AuthPasswordHash(); hash != "" {
-			m.session.Put(toKey, hash)
-			return
-		}
+	if hash := userPasswordHash(nextUser); hash != "" {
+		m.session.Put(toKey, hash)
+		return
 	}
 	m.session.Forget(toKey)
+}
+
+func userPasswordHash(u User) string {
+	if u == nil {
+		return ""
+	}
+	if p, ok := u.(PasswordHashProvider); ok {
+		return p.AuthPasswordHash()
+	}
+	if p, ok := u.(interface{ AuthPassword() string }); ok {
+		return p.AuthPassword()
+	}
+	return ""
+}
+
+func userCredentialDigest(u User) (string, bool) {
+	hash := userPasswordHash(u)
+	if hash == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(hash))
+	return hex.EncodeToString(sum[:]), true
 }

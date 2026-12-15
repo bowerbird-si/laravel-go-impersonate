@@ -60,6 +60,10 @@ var (
 	// the session (fail closed).
 	ErrCorruptState = errors.New("impersonate: corrupt impersonation session state")
 
+	// ErrCredentialChanged reports that the original impersonator's password
+	// hash changed while impersonation was active, causing Leave to fail closed.
+	ErrCredentialChanged = errors.New("impersonate: impersonator credentials changed")
+
 	// ErrSessionRegenerate reports that session regeneration failed during a
 	// Take or Leave transition.
 	ErrSessionRegenerate = errors.New("impersonate: session regeneration failed")

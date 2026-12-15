@@ -36,4 +36,5 @@ test_386_exclude = ["./laravelimpersonate/..."]  # go.laravel.com@v0.3.0/paginat
 # TEST_DATABASE_URL = "{postgres_url}"
 
 [ci.skip]
-parity = "Temporary while waiting for fixture owner bowerbird-si/laravel-rust-impersonate to land its initial PHP fixtures commit."
+# step = "Why this step doesn't apply, in a sentence."
+# test-386 = "A dependency can't build for 32-bit GOARCH=386."
