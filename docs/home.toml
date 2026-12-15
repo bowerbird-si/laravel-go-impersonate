@@ -1,0 +1,92 @@
+tagline = "Go port of lab404/laravel-impersonate: user impersonation with policy hooks, guards, events, and route protection."
+lead = "Switches the active authenticated session user for authorized operators and restores the original account on leave. Enforces both policy hooks on every take, blocks self and nested impersonation, regenerates session IDs and CSRF tokens on take and leave, isolates remember-me cookies, and uses CSRF-protected POST routes. Verified against 54 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-impersonate"
+
+[[feature]]
+title = "Fail-closed policy hooks"
+text = "Evaluates both CanImpersonate and CanBeImpersonated inside Manager.Take on every call, failing closed when a user type implements neither interface nor custom Policy callbacks."
+
+[[feature]]
+title = "No self or nested impersonation"
+text = "Rejects self-impersonation on the same guard and blocks chained impersonation while an impersonation session is active."
+
+[[feature]]
+title = "Session regeneration and credential binding"
+text = "Regenerates session IDs and CSRF tokens on both take and leave, and fails closed on leave if the impersonator was deleted or their password changed."
+
+[[feature]]
+title = "POST + CSRF routes and route protection"
+text = "Mounts CSRF-protected POST routes for take and leave and ships ProtectFromImpersonation middleware with Cache-Control: no-store and same-origin redirect validation."
+
+[[feature]]
+title = "Remember-me and multi-guard isolation"
+text = "Saves and expires remember_web cookies during impersonation, restores them on leave without rotating remember tokens, and supports cross-guard switching."
+
+[[feature]]
+title = "Stdlib-only core and PHP fixture parity"
+text = "Ships a zero-dependency core package (impersonate) plus in-memory fakes (impersonatetest), tested against 54 PHP 8.5 fixtures and four native Go fuzz targets."
+
+[[example]]
+title = "Register the package, routes, and middleware"
+text = "Install laravelimpersonate.New[User](), mount CSRF-protected POST routes, and guard sensitive routes with ProtectFromImpersonation."
+lang = "go"
+code = '''
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelimpersonate.New[User](func(cfg *laravelimpersonate.Config[User]) {
+			cfg.TakeRedirectTo = "/dashboard"
+			cfg.LeaveRedirectTo = "/admin/users"
+		}),
+	},
+	Middleware: func(m *laravel.Middleware, _ *config.Config) {
+		m.Web.Append(auth.Session[User]{})
+	},
+	Routes: laravel.Routes{
+		Web: func(route *routing.Router, _ *config.Config) {
+			laravelimpersonate.Routes[User](route)
+			route.Middleware(laravelimpersonate.ProtectFromImpersonation{}).
+				Get("/billing", showBilling)
+		},
+	},
+}
+'''
+
+[[example]]
+title = "Listen for TakeImpersonation and LeaveImpersonation"
+text = "Subscribe to lifecycle events in laravel.Options.Listeners to write an audit trail."
+lang = "go"
+code = '''
+Listeners: []laravel.Listener{
+	laravel.Listen(func(ctx context.Context, e laravelimpersonate.TakeImpersonation) error {
+		slog.InfoContext(ctx, "impersonation started",
+			"impersonator", e.Impersonator.AuthIdentifier(),
+			"impersonated", e.Impersonated.AuthIdentifier(),
+		)
+		return nil
+	}),
+},
+'''
+
+[[example]]
+title = "Use the stdlib-only core manager"
+text = "Exercise take and leave directly in any Go service or test using impersonate and impersonatetest."
+lang = "go"
+code = '''
+admin := &impersonatetest.User{ID: "1", Name: "Admin", AllowTake: true}
+member := &impersonatetest.User{ID: "2", Name: "Member", AllowTarget: true}
+guard := impersonatetest.NewGuard("web", admin, member)
+guard.Login(admin)
+
+mgr, err := impersonate.NewManager(
+	impersonate.DefaultConfig(),
+	impersonatetest.NewSession(),
+	impersonatetest.NewGuardRegistry(guard),
+)
+if err != nil {
+	return err
+}
+if err := mgr.Take(ctx, admin, member, "web"); err != nil {
+	return err
+}
+return mgr.Leave(ctx)
+'''

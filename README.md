@@ -6,10 +6,7 @@
 
 Go port of [`lab404/laravel-impersonate`](https://github.com/404labfr/laravel-impersonate): user impersonation with policy hooks, guard switching, events and route protection.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
-
-**Status:** in development, not released yet.
+It provides a stdlib-only core manager (`impersonate`), in-memory test fakes (`impersonatetest`), and a Laravel for Go v0.3 adapter (`laravelimpersonate`), tested against fixtures that PHP itself generates.
 
 ## Quick start
 
@@ -18,22 +15,64 @@ go get github.com/bowerbird-si/laravel-go-impersonate
 ```
 
 ```go
-package impersonate_test
+package main
 
 import (
+	"context"
 	"fmt"
 
-	"github.com/bowerbird-si/laravel-go-impersonate"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
+
+	"github.com/bowerbird-si/laravel-go-impersonate/laravelimpersonate"
 )
 
-// The quick start: the README shows this example, and CI runs it.
-func Example() {
-	fmt.Println(impersonate.Version != "")
-	// Output: true
+type User struct {
+	ID       string
+	Password string
+	IsAdmin  bool
+}
+
+func (u User) AuthIdentifier() string    { return u.ID }
+func (u User) AuthPassword() string      { return u.Password }
+func (u User) AuthRememberToken() string { return "" }
+func (u User) CanImpersonate() bool      { return u.IsAdmin }
+func (u User) CanBeImpersonated() bool   { return !u.IsAdmin }
+
+func appOptions() laravel.Options {
+	return laravel.Options{
+		Packages: []laravel.Package{
+			laravelimpersonate.New[User](func(cfg *laravelimpersonate.Config[User]) {
+				cfg.TakeRedirectTo = "/dashboard"
+				cfg.LeaveRedirectTo = "/admin/users"
+			}),
+		},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			m.Web.Append(auth.Session[User]{})
+		},
+		Listeners: []laravel.Listener{
+			laravel.Listen(func(_ context.Context, e laravelimpersonate.TakeImpersonation) error {
+				fmt.Printf("impersonate: %s -> %s\n", e.Impersonator.AuthIdentifier(), e.Impersonated.AuthIdentifier())
+				return nil
+			}),
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				laravelimpersonate.Routes[User](route)
+				route.Middleware(laravelimpersonate.ProtectFromImpersonation{}).
+					Get("/billing", func(*web.Request) *web.Response {
+						return web.Text("Billing settings")
+					})
+			},
+		},
+	}
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same setup is compiled in [`laravelimpersonate/example_test.go`](laravelimpersonate/example_test.go) (pass `laravel.Options` to `laravel.New` in `main` and submit `POST` forms with a CSRF token to `/impersonate/take/{id}` and `/impersonate/leave`). A standalone core manager example that runs in CI is in [`example_test.go`](example_test.go).
 
 ## PHP parity
 
@@ -49,11 +88,14 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- **`routes.http_method`:** Built-in routes register `POST /impersonate/take/{id}/{guardName?}` and `POST /impersonate/leave` protected by Laravel for Go's `ValidateCSRFToken` middleware rather than `GET` routes, preventing cross-site requests and link prefetches from triggering identity switches.
+- **`manager.take.policy_enforcement`:** `Manager.Take` enforces `CanImpersonate()`, `CanBeImpersonated()` (failing closed when unimplemented), active actor identity matching, self-impersonation denial, nested-impersonation denial, session regeneration on both take and leave, same-origin redirect validation, and impersonator credential-change verification on leave. Refused `CanBeImpersonated()` requests in `TakeHandler` return HTTP 403 Forbidden.
+- **`listener.clear_on_login_logout`:** `go.laravel.com/auth` v0.3.0 does not dispatch `Login` or `Logout` events. `auth.Logout` invalidates the full session automatically (clearing impersonation keys); call `laravelimpersonate.Clear(r)` on custom login switches.
+- **`blade.directives`:** Laravel for Go renders `html/template` views rather than PHP Blade; `Package.Register` provides the equivalent `impersonating`, `canImpersonate`, and `canBeImpersonated` template functions via `app.ViewFuncs`.
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-impersonate/blob/main/docs/index.md).
+See the [guide](docs/index.md).
 
 ## Compatibility
 
@@ -64,7 +106,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-impersonate/blob/main
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-28 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+29 tests · 54 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
