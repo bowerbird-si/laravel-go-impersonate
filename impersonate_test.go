@@ -602,14 +602,6 @@ func TestSessionRegenerateFailureAbortsTransition(t *testing.T) {
 	}
 }
 
-type bareUserWithPassword struct {
-	id   string
-	pass string
-}
-
-func (u bareUserWithPassword) AuthIdentifier() string   { return u.id }
-func (u bareUserWithPassword) AuthPasswordHash() string { return u.pass }
-
 type prefixSealer struct{}
 
 func (prefixSealer) Seal(plain string) (string, error) { return "SEALED:" + plain, nil }
