@@ -6,7 +6,7 @@
 
 Go port of [`lab404/laravel-impersonate`](https://github.com/404labfr/laravel-impersonate): user impersonation with policy hooks, guard switching, events and route protection.
 
-It provides a stdlib-only core manager (`impersonate`), in-memory test fakes (`impersonatetest`), and a Laravel for Go v0.3 adapter (`laravelimpersonate`), tested against fixtures that PHP itself generates.
+It provides a stdlib-only core manager (`impersonate`), in-memory test fakes (`impersonatetest`), and a Laravel for Go v0.4 adapter (`laravelimpersonate`), tested against fixtures that PHP itself generates.
 
 ## Quick start
 
@@ -106,7 +106,7 @@ See the [guide](docs/index.md).
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-impersonate` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-impersonate` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

@@ -5,7 +5,7 @@ Install `laravel-go-impersonate`, implement the two policy methods on your user 
 ## Prerequisites
 
 - Go 1.27 or newer.
-- A Laravel for Go (`go.laravel.com` v0.3.0) application using a server-side session driver (`database`, `redis`, `file`, or `memory`; stateless `SESSION_DRIVER=cookie` is rejected at startup) and the `web` middleware stack (`StartSession`, `EncryptCookies`, `ValidateCSRFToken`, and `auth.Session[User]{}`).
+- A Laravel for Go (`go.laravel.com` v0.4.0) application using a server-side session driver (`database`, `redis`, `file`, or `memory`; stateless `SESSION_DRIVER=cookie` is rejected at startup) and the `web` middleware stack (`StartSession`, `EncryptCookies`, `ValidateCSRFToken`, and `auth.Session[User]{}`).
 
 ## Installation
 

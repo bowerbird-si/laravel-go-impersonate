@@ -2,7 +2,7 @@
 
 Go port of [`lab404/laravel-impersonate`](https://github.com/404labfr/laravel-impersonate): session-based user impersonation with policy hooks, guard switching, events, and route protection for Laravel for Go.
 
-The package provides a stdlib-only core manager (`impersonate`), in-memory test fakes (`impersonatetest`), and a Laravel for Go v0.3 adapter (`laravelimpersonate`) with CSRF-protected POST routes, `ProtectFromImpersonation` middleware, typed lifecycle events, and template helpers.
+The package provides a stdlib-only core manager (`impersonate`), in-memory test fakes (`impersonatetest`), and a Laravel for Go v0.4 adapter (`laravelimpersonate`) with CSRF-protected POST routes, `ProtectFromImpersonation` middleware, typed lifecycle events, and template helpers.
 
 | If you want to… | Read |
 | --- | --- |
