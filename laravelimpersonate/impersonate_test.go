@@ -246,6 +246,12 @@ func newTestApp(
 					}
 					return web.Text("ok")
 				})
+				route.Post("/logout", func(r *web.Request) *web.Response { auth.Logout(r); return web.Text("ok") })
+				route.Post("/logout-device", func(r *web.Request) *web.Response { auth.LogoutCurrentDevice(r); return web.Text("ok") })
+				route.Post("/rotate", func(r *web.Request) *web.Response {
+					r.Session().Regenerate()
+					return web.Text(fmt.Sprint(laravelimpersonate.IsImpersonating(r)))
+				})
 				route.Get("/whoami", func(r *web.Request) *web.Response {
 					u := auth.User[testUser](r)
 					if u == nil {
@@ -1285,3 +1291,29 @@ func TestSecurityRecheckRegressionsHTTP(t *testing.T) {
 // Compile-time check that fstest.MapFS satisfies fs.FS.
 var _ fs.FS = fstest.MapFS{}
 var _ *session.Session = nil
+
+func TestApplicationAuthTransitions(t *testing.T) {
+	for path, want := range map[string]string{"/test-login/2": "user=2 impersonating=false by=", "/test-login/1": "user=1 impersonating=false by=", "/logout": "guest", "/logout-device": "guest", "/rotate": "guest"} {
+		t.Run(path, func(t *testing.T) {
+			app, _, _ := newTestApp(t, newTestUserStore(), nil)
+			b := newBrowser(app)
+			post := func(path string) *httptest.ResponseRecorder {
+				return b.do(http.MethodPost, path, url.Values{"_token": {b.csrfToken(t)}}, nil)
+			}
+			if post("/test-login/1").Code != 200 || post("/impersonate/take/2").Code != 302 {
+				t.Fatal("setup failed")
+			}
+			res := post(path)
+			if res.Code != 200 || (path == "/rotate" && res.Body.String() != "false") {
+				t.Fatalf("transition: %d %s", res.Code, res.Body.String())
+			}
+			if got := b.do(http.MethodGet, "/whoami", nil, nil).Body.String(); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			post("/impersonate/leave")
+			if got := b.do(http.MethodGet, "/whoami", nil, nil).Body.String(); got != want {
+				t.Fatal("unexpected restoration")
+			}
+		})
+	}
+}

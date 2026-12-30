@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"go.laravel.com/config"
+	"go.laravel.com/session"
 	"go.laravel.com/web"
 
 	"github.com/bowerbird-si/laravel-go-impersonate"
@@ -136,6 +137,39 @@ func (noStoreImpersonateMiddleware) Handle(r *web.Request, next web.Next) *web.R
 	return res
 }
 
+// A manual rotation keeps session values. Never carry the impersonation into
+// that new session, even when the target user has not changed.
+func staleSession(r *web.Request) bool {
+	s := r.Session()
+	bound, ok := s.Value[string]("_impersonate_session_id")
+	if !ok {
+		return s.Exists("_impersonate_grant")
+	}
+	if bound != s.ID() {
+		return true
+	}
+	guard, _ := s.Value[string](StateFrom(r).coreConfig.SessionGuardUsing)
+	if guard != "web" {
+		return false
+	}
+	target, _ := s.Value[string]("_impersonate_target_id")
+	current, _ := s.Value[string](session.UserIDKey)
+	return target == "" || current != target
+}
+
+func discardStale(r *web.Request) {
+	if !r.HasSession() || !staleSession(r) {
+		return
+	}
+	s := r.Session()
+	target, _ := s.Value[string]("_impersonate_target_id")
+	current, _ := s.Value[string](session.UserIDKey)
+	Clear(r)
+	if current != "" && current == target {
+		s.Invalidate()
+	}
+}
+
 // cookieSyncMiddleware attaches a per-request state slot to ctx so view
 // helpers can inspect request impersonation state, remember-me cookie updates
 // from Take/Leave are attached to the HTTP response automatically, and
@@ -151,7 +185,10 @@ func (cookieSyncMiddleware) Handle(r *web.Request, next web.Next) *web.Response 
 	state := &requestState{req: r}
 	req := r.WithContext(withRequestState(r.Context(), state))
 	state.req = req
+	discardStale(req)
+	state.captureGrant()
 	res := next(req)
+	discardStale(req)
 	if preSessionID != "" && r != nil && r.HasSession() && r.Session().ID() != preSessionID && !HasAnyImpersonationState(req) {
 		if st := StateFrom(req); st != nil && st.grants != nil {
 			if revoker, ok := st.grants.(impersonate.SessionRevoker); ok {

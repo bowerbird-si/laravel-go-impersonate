@@ -21,4 +21,4 @@ For vulnerability reporting and supported versions, see [SECURITY.md](../SECURIT
 - **Mount routes under the `web` middleware stack:** Keep `EncryptCookies`, `StartSession`, `ValidateCSRFToken`, and `auth.Session[U]{}` active on impersonation routes.
 - **Protect sensitive actions:** Attach `ProtectFromImpersonation` to password changes, MFA management, API token creation, billing changes, and account deletion routes.
 - **Audit impersonation sessions:** Subscribe to `TakeImpersonation` and `LeaveImpersonation` events and record who impersonated whom, when, and from which guard.
-- **Clear state on custom logins:** If your application switches users via a custom `auth.Login` handler without logging out first, call `laravelimpersonate.Clear(r)`.
+- **Clear state on custom logins:** The package listens for `LoggedIn`, `LoggedOut` and `CurrentDeviceLoggedOut` on web requests. A normal login ends impersonation even for the same user. The package ignores its own login during take and leave. Keep `laravelimpersonate.Clear(r)` for custom authentication that bypasses these events.

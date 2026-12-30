@@ -28,8 +28,10 @@ const authFingerprintKey = "_auth.web.fingerprint"
 const rememberSealPrefix = "impersonate.remember.v1|"
 
 type requestStateKey struct{}
+type internalLoginKey struct{}
 
 type requestState struct {
+	grant   string
 	req     *web.Request
 	mu      sync.Mutex
 	cookies []*http.Cookie
@@ -42,6 +44,18 @@ func withRequestState(ctx context.Context, state *requestState) context.Context 
 func requestStateFrom(ctx context.Context) *requestState {
 	s, _ := ctx.Value(requestStateKey{}).(*requestState)
 	return s
+}
+
+// Logout flushes the session before dispatch. Retain the grant for stores
+// that support deletion by token only.
+func (s *requestState) captureGrant() {
+	if s == nil || !s.req.HasSession() {
+		return
+	}
+	grant, _ := s.req.Session().Value[string]("_impersonate_grant")
+	s.mu.Lock()
+	s.grant = grant
+	s.mu.Unlock()
 }
 
 func (s *requestState) addCookie(c *http.Cookie) {
@@ -281,7 +295,8 @@ func (g *webGuard[U]) QuietLogin(_ context.Context, user impersonate.User) error
 	// auth.Login updates session.UserIDKey and the signed _auth.web.fingerprint,
 	// regenerates the session, and updates the in-request auth guard without
 	// rotating remember_token.
-	if err := auth.Login(g.req, ptr, false); err != nil {
+	req := g.req.WithContext(context.WithValue(g.req.Context(), internalLoginKey{}, true))
+	if err := auth.Login(req, ptr, false); err != nil {
 		return err
 	}
 	copied := *ptr
@@ -388,6 +403,7 @@ func (d laravelEventDispatcher) DispatchTake(ctx context.Context, ev impersonate
 	if d.req != nil {
 		ctx = d.req.Context()
 	}
+	requestStateFrom(ctx).captureGrant()
 	return event.Dispatch(ctx, TakeImpersonation{
 		Impersonator:      ev.Impersonator,
 		Impersonated:      ev.Impersonated,

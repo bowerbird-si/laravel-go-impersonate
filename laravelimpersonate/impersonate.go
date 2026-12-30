@@ -90,6 +90,16 @@ func (p *Package[U]) Register(app *laravel.Registrar) error {
 
 	app.Services(svc)
 	app.Services(state)
+	app.Listeners(
+		laravel.Listen(func(ctx context.Context, _ auth.LoggedIn[U]) error {
+			if ctx.Value(internalLoginKey{}) != true {
+				clearAfterAuth(ctx)
+			}
+			return nil
+		}),
+		laravel.Listen(func(ctx context.Context, _ auth.LoggedOut[U]) error { clearAfterAuth(ctx); return nil }),
+		laravel.Listen(func(ctx context.Context, _ auth.CurrentDeviceLoggedOut[U]) error { clearAfterAuth(ctx); return nil }),
+	)
 
 	// Attach global Cache-Control: no-store enforcement for impersonation routes
 	// (covering router-level 405/404 responses), per-session-cookie serialization
@@ -320,7 +330,7 @@ func IsImpersonating(r *web.Request) bool {
 	if r == nil || !r.HasSession() {
 		return false
 	}
-	id, ok := r.Session().Value[string](StateFrom(r).coreConfig.SessionKey)
+	id, ok := ImpersonatorID(r)
 	return ok && id != ""
 }
 
@@ -343,6 +353,9 @@ func HasAnyImpersonationState(r *web.Request) bool {
 // ImpersonatorID returns the original impersonator's identifier stored in r's session.
 func ImpersonatorID(r *web.Request) (string, bool) {
 	if r == nil || !r.HasSession() {
+		return "", false
+	}
+	if staleSession(r) {
 		return "", false
 	}
 	return r.Session().Value[string](StateFrom(r).coreConfig.SessionKey)
@@ -400,6 +413,19 @@ func CanBeImpersonated[U auth.Authenticatable](r *web.Request, target impersonat
 		g = guardName[0]
 	}
 	return mgr.CanBeImpersonated(r.Context(), target, g)
+}
+
+func clearAfterAuth(ctx context.Context) {
+	if state := requestStateFrom(ctx); state != nil {
+		state.mu.Lock()
+		grant := state.grant
+		state.grant = ""
+		state.mu.Unlock()
+		if grant != "" && state.req.HasSession() && !state.req.Session().Exists("_impersonate_grant") {
+			_ = StateFrom(state.req).grants.Delete(ctx, grant)
+		}
+		Clear(state.req)
+	}
 }
 
 // Clear removes all impersonation state from r's session, revokes any active

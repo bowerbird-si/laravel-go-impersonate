@@ -35,7 +35,7 @@ Listeners: []laravel.Listener{
 },
 ```
 
-**How it works and pitfalls:** `e.Impersonated` on `LeaveImpersonation` can be `nil` if the impersonated user was deleted before the operator left impersonation, so guard against `nil` before reading `AuthIdentifier()`. Standard login and logout events are not dispatched during quiet switches.
+**How it works and pitfalls:** `e.Impersonated` on `LeaveImpersonation` can be `nil` if the impersonated user was deleted before the operator left impersonation, so guard against `nil` before reading `AuthIdentifier()`. The built-in web guard emits `LoggedIn` during its own switches. The package excludes these calls from automatic cleanup.
 
 ## Protect billing and security routes
 

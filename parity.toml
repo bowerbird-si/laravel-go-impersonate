@@ -390,7 +390,7 @@ id = "listener.clear_on_login_logout"
 upstream = "ImpersonateServiceProvider Login and Logout listeners calling clear()"
 status = "diverged"
 core = true
-reason = "go.laravel.com/auth v0.3.0 does not emit Login or Logout events; auth.Logout invalidates the entire session automatically, and applications performing custom login switches call laravelimpersonate.Clear(r) or Manager.Clear() explicitly."
+reason = "Framework logins during take and leave emit LoggedIn. The adapter distinguishes those calls from ordinary logins."
 tests = [
   "conformance_core_test.go::TestCoreManagerFlowsMatchPHPFixtures",
   "laravelimpersonate/impersonate_test.go::TestViewFuncsAndClear",

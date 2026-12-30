@@ -6,6 +6,17 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Ordinary login and logout events now end impersonation immediately.
+
+### Migration from 0.3
+
+Before, applications called the cleanup hook after a normal login. After upgrading,
+let the package handle those events. Finish active impersonations before upgrading.
+
+The package listens for `LoggedIn`, `LoggedOut` and `CurrentDeviceLoggedOut` on web requests. A normal login ends impersonation even for the same user. The package ignores its own login during take and leave. Keep `laravelimpersonate.Clear(r)` for custom authentication that bypasses these events.
+
 ## [0.3.0] - 2026-12-28
 
 Requires `go.laravel.com` v0.7.0 (was v0.4.0).
