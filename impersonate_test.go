@@ -657,6 +657,9 @@ func TestSecurityGateRegressionsCore(t *testing.T) {
 		}
 		// Simulate independent login regenerating session ID while keeping member logged in.
 		_ = sess.Regenerate()
+		if mgr.IsImpersonating() {
+			t.Fatal("unexpected impersonation after session rotation")
+		}
 		if err := mgr.Leave(ctx); !errors.Is(err, impersonate.ErrCorruptState) {
 			t.Fatalf("Leave after independent session regen err = %v, want ErrCorruptState", err)
 		}

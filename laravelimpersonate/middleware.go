@@ -149,7 +149,7 @@ func staleSession(r *web.Request) bool {
 		return true
 	}
 	guard, _ := s.Value[string](StateFrom(r).coreConfig.SessionGuardUsing)
-	if guard != "web" {
+	if guard != impersonate.DefaultImpersonatorGuard {
 		return false
 	}
 	target, _ := s.Value[string]("_impersonate_target_id")
@@ -161,13 +161,8 @@ func discardStale(r *web.Request) {
 	if !r.HasSession() || !staleSession(r) {
 		return
 	}
-	s := r.Session()
-	target, _ := s.Value[string]("_impersonate_target_id")
-	current, _ := s.Value[string](session.UserIDKey)
 	Clear(r)
-	if current != "" && current == target {
-		s.Invalidate()
-	}
+	r.Session().Invalidate()
 }
 
 // cookieSyncMiddleware attaches a per-request state slot to ctx so view

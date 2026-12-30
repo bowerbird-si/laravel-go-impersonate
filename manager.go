@@ -210,6 +210,9 @@ func (m *Manager) HasAnyImpersonationState() bool {
 // ImpersonatorID returns the original impersonator's identifier from the session.
 // Corresponds to PHP's ImpersonateManager::getImpersonatorId().
 func (m *Manager) ImpersonatorID() (string, bool) {
+	if bound, ok := m.sessionString(sessionIDBindingKey); ok && bound != m.currentSessionID() {
+		return "", false
+	}
 	return m.sessionString(m.config.SessionKey)
 }
 
